@@ -32,6 +32,7 @@ from db import SessionLocal
 log = logging.getLogger(__name__)
 
 KM_PER_DEGREE = 111.32
+_LOCK_KEY = 0x51740001  # arbitrary, unique to fire clustering
 
 
 def _eps_km() -> float:
@@ -104,6 +105,9 @@ def assign_incidents() -> list[int]:
     eps_deg = _eps_km() / KM_PER_DEGREE
 
     with SessionLocal() as db:
+        # Serialize clustering across processes/connections: two concurrent runs
+        # would both allocate new incidents for the same unassigned pixels.
+        db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _LOCK_KEY})
         db.execute(text("""
             CREATE TEMP TABLE _clu ON COMMIT DROP AS
             SELECT
