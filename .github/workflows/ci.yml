@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-tests:
+    name: Backend tests (PostGIS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      SITUAID_TEST_DB: "1"
+      DATABASE_URL: postgresql://situaid:situaid@localhost:55432/situaid
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same image as docker-compose (PostGIS + pgvector), built from db.Dockerfile.
+      # Service containers can't be built from a Dockerfile, so build and run it here.
+      - name: Build database image
+        working-directory: .
+        run: docker build -f db.Dockerfile -t situaid-testdb .
+
+      - name: Start database
+        working-directory: .
+        run: |
+          docker run -d --name situaid-test-db \
+            -e POSTGRES_USER=situaid -e POSTGRES_PASSWORD=situaid -e POSTGRES_DB=situaid \
+            -p 55432:5432 situaid-testdb
+          for i in $(seq 1 30); do
+            docker exec situaid-test-db pg_isready -U situaid -h localhost && exit 0
+            sleep 2
+          done
+          docker logs situaid-test-db
+          exit 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"   # matches backend/Dockerfile
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      # Skip the heavy runtime-only packages (PyTorch via sentence-transformers,
+      # rasterio, Earth Engine): the code imports them lazily inside the functions
+      # that use them, and the tests don't call those. Every other pin is kept.
+      - name: Install dependencies
+        run: |
+          grep -viE '^(sentence-transformers|rasterio|earthengine-api)' requirements.txt > /tmp/requirements-ci.txt
+          pip install -r /tmp/requirements-ci.txt pytest
+
+      - name: Run tests
+        run: pytest -v tests
+
+  frontend-build:
+    name: Frontend build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"   # matches frontend/Dockerfile
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
