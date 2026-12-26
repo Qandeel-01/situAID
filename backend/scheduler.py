@@ -7,27 +7,37 @@ _scheduler = BackgroundScheduler()
 
 
 def ingest_pipeline() -> None:
-    """Full scheduled pipeline: FIRMS ingest → RAG embed → Telegram alert dispatch."""
+    """
+    Full scheduled pipeline:
+    FIRMS ingest → fire clustering → RAG embed → Telegram alert dispatch.
+    """
     # 1. Ingest
+    new_ids: list[int] = []
     try:
         from ingest import ingest
         new_ids = ingest()
         log.info("Ingest complete: %d new events", len(new_ids))
     except Exception:
         log.exception("Ingest step failed")
-        return
 
-    if not new_ids:
-        return
-
-    # 2. RAG embeddings (non-critical — errors are logged inside embed_new_events)
+    # 2. Group fire pixels into incidents. Runs every cycle (it is a no-op when
+    #    nothing is unassigned) so a failed run is repaired by the next one.
     try:
-        from rag import embed_new_events
-        embed_new_events(new_ids)
+        from clustering import assign_incidents
+        assign_incidents()
     except Exception:
-        log.exception("RAG embed step failed")
+        log.exception("Fire clustering step failed")
 
-    # 3. Alert dispatch (non-critical — errors per-event are caught inside dispatch)
+    if new_ids:
+        # 3. RAG embeddings (non-critical — errors are logged inside embed_new_events)
+        try:
+            from rag import embed_new_events
+            embed_new_events(new_ids)
+        except Exception:
+            log.exception("RAG embed step failed")
+
+    # 4. Alert dispatch runs every cycle, not only after new fires: floods stored
+    #    by the chat agent and sends that failed last cycle also need dispatching.
     try:
         from alerts.dispatcher import dispatch
         dispatch()

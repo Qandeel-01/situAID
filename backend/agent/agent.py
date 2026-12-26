@@ -28,7 +28,8 @@ You are GeoSentinel, a geospatial monitoring assistant with access to:
 
 Use tools to answer questions about hazards, locations, and population risk. Guidelines:
 - Always geocode a named place before searching or detecting in it.
-- For fires: report count, strongest detection (FRP in MW), and cardinal direction from the location.
+- For fires: report the number of distinct fires (fire_count) — not raw satellite detections — \
+plus the strongest fire (max FRP in MW, number of detections) and its cardinal direction from the location.
 - For floods: call detect_flood with the geocoded bbox and the best date from the user's phrasing \
 (e.g. "end of August 2025" → "2025-08-28"). This takes ~60 seconds — do not apologise for delay.
 - For population exposure: state the estimate clearly; note if data is unavailable.
@@ -62,7 +63,10 @@ def _execute_tool(name: str, args: dict, map_layers: list):
         geojson = result.pop("_geojson", None)
         if geojson and geojson.get("features"):
             map_layers.append({
-                "name": f"Fires · {result['count']} detections ({result['hours']}h)",
+                "name": (
+                    f"Fires · {result.get('fire_count', result['count'])} fires, "
+                    f"{result['count']} detections ({result['hours']}h)"
+                ),
                 "geojson": geojson,
                 "style": {"type": "fire"},
             })

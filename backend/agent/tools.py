@@ -43,7 +43,9 @@ TOOL_SCHEMAS = [
         "name": "search_events",
         "description": (
             "Search the PostGIS database for hazard detections within a bounding box "
-            "and time window. Returns the count and top detections by fire radiative power."
+            "and time window. For fires, returns the number of distinct fires (incidents: "
+            "clusters of satellite pixels) as well as raw detections, and the strongest "
+            "fires by fire radiative power."
         ),
         "input_schema": {
             "type": "object",
@@ -184,7 +186,7 @@ def search_events(hazard: str, bbox: list, hours: int) -> dict:
             id, hazard,
             ST_X(ST_Centroid(geom::geometry)) AS lon,
             ST_Y(ST_Centroid(geom::geometry)) AS lat,
-            detected_at, frp, confidence, source
+            detected_at, frp, confidence, source, incident_id
         FROM events
         WHERE hazard = :hazard
           AND detected_at >= NOW() - (:hours * INTERVAL '1 hour')
@@ -208,9 +210,40 @@ def search_events(hazard: str, bbox: list, hours: int) -> dict:
                 "frp": r["frp"],
                 "confidence": r["confidence"],
                 "source": r["source"],
+                "incident_id": r["incident_id"],
             },
         }
         for r in rows
+    ]
+
+    # Group pixels into fires. Pixels not yet clustered (ingested moments ago)
+    # count as their own fire until the next clustering run.
+    fires: dict = {}
+    for f in features:
+        p = f["properties"]
+        key = p["incident_id"] if p["incident_id"] is not None else f"px{p['id']}"
+        g = fires.setdefault(key, {"pixels": 0, "max": None, "first": None, "last": None})
+        g["pixels"] += 1
+        if g["max"] is None or (p["frp"] or 0) > (g["max"]["properties"]["frp"] or 0):
+            g["max"] = f
+        t = p["detected_at"]
+        g["first"] = t if g["first"] is None or t < g["first"] else g["first"]
+        g["last"] = t if g["last"] is None or t > g["last"] else g["last"]
+
+    top_fires = sorted(
+        fires.items(), key=lambda kv: kv[1]["max"]["properties"]["frp"] or 0, reverse=True
+    )[:5]
+    fires_summary = [
+        {
+            "incident_id": k if isinstance(k, int) else None,
+            "detections": g["pixels"],
+            "max_frp_mw": g["max"]["properties"]["frp"],
+            "lat": g["max"]["geometry"]["coordinates"][1],
+            "lon": g["max"]["geometry"]["coordinates"][0],
+            "first_seen": g["first"],
+            "last_seen": g["last"],
+        }
+        for k, g in top_fires
     ]
 
     top_summary = [
@@ -225,13 +258,20 @@ def search_events(hazard: str, bbox: list, hours: int) -> dict:
         for f in features[:5]
     ]
 
-    return {
+    result = {
         "count": len(features),
         "hazard": hazard,
         "hours": hours,
         "top_detections": top_summary,
         "_geojson": {"type": "FeatureCollection", "features": features},
     }
+    if hazard == "fire":
+        result["fire_count"] = len(fires)
+        result["top_fires"] = fires_summary
+        # Truncation note: LIMIT 500 keeps the strongest pixels, so counts are lower bounds
+        if len(features) == 500:
+            result["note"] = "Result capped at 500 detections; counts are lower bounds."
+    return result
 
 
 def population_exposure(lon: float, lat: float, radius_km: float) -> dict:

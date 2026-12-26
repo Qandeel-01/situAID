@@ -200,10 +200,13 @@ function ChatContent({ messages, onSend, thinking }) {
 
       <div style={S.inputArea}>
         <input
+          id="chat-input"
+          name="chat-input"
           style={S.input}
           value={input}
           placeholder="Ask about fires, floods, risk…"
           disabled={thinking}
+          autoComplete="off"
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && submit()}
         />
