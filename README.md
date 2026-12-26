@@ -39,6 +39,8 @@ cp .env.example .env
 docker compose up --build
 ```
 
+The API is up within seconds: the first FIRMS ingest runs in the background (check progress at `GET /health` → `ingest.running`), then repeats every 30 minutes. The fire map fills in once it finishes.
+
 The backend runs on port `8000`, the React UI on port `5173` (or whichever host ports you configure in `docker-compose.yml`).
 
 ---
@@ -60,10 +62,10 @@ The agent geocodes locations, queries the live events database, optionally runs 
 
 | Endpoint | Description |
 |---|---|
-| `GET /health` | Liveness check — returns `{"status":"ok","gee":bool}` |
+| `GET /health` | Liveness check — `{"status":"ok","gee":bool,"ingest":{running, last_started, last_finished, last_inserted, last_error, next_run}}` |
 | `GET /events` | GeoJSON of stored events — `?hazard=fire&hours=48&bbox=w,s,e,n` |
 | `GET /incidents` | GeoJSON of fire incidents (one polygon per fire) — `?hours=48&bbox=w,s,e,n&min_frp=0` |
-| `POST /ingest` | Manually trigger a FIRMS fire fetch + clustering |
+| `POST /ingest` | Run the full pipeline now (FIRMS fetch → clustering → embed → alerts); `409` if a run is already in progress |
 | `POST /chat` | LLM agent — `{"message": "...", "history": [...]}` |
 | `POST /detect/flood` | Direct flood detection — `{"bbox":[w,s,e,n], "event_date":"YYYY-MM-DD"}` |
 | `POST /docs` | Store a free-text document in the RAG vector store |

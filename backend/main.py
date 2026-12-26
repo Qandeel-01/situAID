@@ -2,7 +2,7 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy import text
@@ -20,7 +20,7 @@ log = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     init_db()
     gee.init()          # non-fatal: logs a warning if env vars are absent
-    scheduler.start()
+    scheduler.start()   # returns at once; the first ingest runs in the background
     yield
     scheduler.stop()
 
@@ -39,7 +39,7 @@ app.add_middleware(
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "gee": gee.ready()}
+    return {"status": "ok", "gee": gee.ready(), "ingest": scheduler.status()}
 
 
 # ── Events (Phase 1) ──────────────────────────────────────────────────────────
@@ -106,12 +106,15 @@ def get_events(
 
 @app.post("/ingest")
 def trigger_ingest():
-    """Manually trigger a FIRMS ingest + fire clustering (returns counts)."""
-    from clustering import assign_incidents
-    from ingest import ingest as run_ingest
-    ids = run_ingest()
-    incidents = assign_incidents()
-    return {"inserted": len(ids), "incidents_updated": len(incidents)}
+    """
+    Manually run the full pipeline (FIRMS ingest → clustering → embed → alerts) and
+    return the count of new events. 409 if a run (e.g. the scheduled one) is in progress.
+    """
+    try:
+        inserted = scheduler.run_pipeline(wait=False)
+    except scheduler.IngestBusy:
+        raise HTTPException(status_code=409, detail="An ingest run is already in progress")
+    return {"inserted": inserted, "ingest": scheduler.status()}
 
 
 @app.get("/incidents")
