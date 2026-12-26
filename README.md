@@ -1,5 +1,7 @@
 # situAID
 
+[![CI](https://github.com/Qandeel-01/situAID/actions/workflows/ci.yml/badge.svg)](https://github.com/Qandeel-01/situAID/actions/workflows/ci.yml)
+
 Real-time geospatial hazard monitoring you can **chat with**.
 
 NASA FIRMS satellite fire detections flow into PostGIS every 30 minutes. An LLM agent answers natural-language questions, maps on-demand Sentinel-1 SAR flood extents via Google Earth Engine, estimates population exposure, and sends proactive Telegram alerts when new high-severity events are detected. A vector RAG store (pgvector) gives the agent memory of past events.
@@ -108,6 +110,8 @@ docker run -d --rm --name situaid-test-db -e POSTGRES_USER=situaid \
   -e POSTGRES_PASSWORD=situaid -e POSTGRES_DB=situaid -p 55432:5432 situaid-testdb
 SITUAID_TEST_DB=1 DATABASE_URL=postgresql://situaid:situaid@localhost:55432/situaid pytest tests
 ```
+
+GitHub Actions runs the full suite (including the PostGIS tests) and a frontend build on every pull request and push to `main` — see [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
 ---
 
