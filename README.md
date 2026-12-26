@@ -12,7 +12,8 @@ NASA FIRMS satellite fire detections flow into PostGIS every 30 minutes. An LLM 
 - **LLM agent** — ask questions in plain English; the agent geocodes, queries the database, and renders results on the map
 - **Flood detection** — on-demand Sentinel-1 SAR change detection via Google Earth Engine; flood polygons stored in PostGIS and rendered as a toggleable map layer
 - **Population exposure** — WorldPop 1 km raster sampled inside a configurable circular buffer
-- **Proactive alerts** — qualifying events trigger a Claude Haiku briefing sent to a Telegram channel; duplicate-safe via a UNIQUE constraint
+- **Fire clustering** — FIRMS pixels are grouped into fire incidents (PostGIS `ST_ClusterDBSCAN`) with ids that stay stable across ingest cycles, so the agent and alerts reason about fires, not satellite pixels
+- **Proactive alerts** — one Claude Haiku briefing per qualifying fire incident or flood, sent to a Telegram channel; never repeated for the same fire, retried if Telegram fails
 - **RAG memory** — `all-MiniLM-L6-v2` embeddings stored in pgvector; the agent retrieves historical context with cosine similarity search
 - **Document ingestion** — `POST /docs` stores any free-text field report in the vector store
 
@@ -61,7 +62,8 @@ The agent geocodes locations, queries the live events database, optionally runs 
 |---|---|
 | `GET /health` | Liveness check — returns `{"status":"ok","gee":bool}` |
 | `GET /events` | GeoJSON of stored events — `?hazard=fire&hours=48&bbox=w,s,e,n` |
-| `POST /ingest` | Manually trigger a FIRMS fire fetch |
+| `GET /incidents` | GeoJSON of fire incidents (one polygon per fire) — `?hours=48&bbox=w,s,e,n&min_frp=0` |
+| `POST /ingest` | Manually trigger a FIRMS fire fetch + clustering |
 | `POST /chat` | LLM agent — `{"message": "...", "history": [...]}` |
 | `POST /detect/flood` | Direct flood detection — `{"bbox":[w,s,e,n], "event_date":"YYYY-MM-DD"}` |
 | `POST /docs` | Store a free-text document in the RAG vector store |
@@ -76,7 +78,34 @@ The agent geocodes locations, queries the live events database, optionally runs 
 3. Visit `https://api.telegram.org/bot<TOKEN>/getUpdates` and copy the `chat.id` from the response
 4. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`
 
-Alerts fire automatically after each ingest cycle for events that exceed `ALERT_FRP_MIN` (fire) or `ALERT_FLOOD_KM2_MIN` (flood). The `alerts` table enforces `UNIQUE(event_id, channel)` so no event is alerted twice.
+Alerts are dispatched after each ingest cycle:
+
+- **Fires** — one alert per fire incident whose strongest pixel reaches `ALERT_FRP_MIN` MW and that was still burning within `ALERT_MAX_AGE_HOURS`. An incident is alerted once, including after it merges with a neighbouring fire.
+- **Floods** — one alert per stored flood whose area reaches `ALERT_FLOOD_KM2_MIN` km², judged by when it was stored (a flood mapped today for last month's date still alerts).
+
+"New" is judged by ingest time, not satellite pass time, because FIRMS near-real-time data arrives roughly 3 hours after the pass. If Telegram is configured but a send fails, the alert is retried next cycle; if Telegram is not configured, alerts still appear in the UI feed.
+
+---
+
+## Fire clustering
+
+FIRMS reports one row per satellite pixel, so one wildfire appears as many detections. After every ingest, pixels detected in the last `CLUSTER_WINDOW_HOURS` are clustered with `ST_ClusterDBSCAN` (`minpoints=1`): pixels within `CLUSTER_EPS_KM` of each other chain into one fire. Clusters keep the id of the incident their existing pixels already belong to; when two fires grow together the lower id is kept and the other is marked `merged_into`. Distances are computed on `(lon·cos(lat), lat)` so `CLUSTER_EPS_KM` means the same at any latitude.
+
+---
+
+## Tests
+
+```bash
+cd backend
+pip install -r requirements.txt pytest
+pytest tests                       # unit tests only
+
+# Integration tests need a throwaway PostGIS + pgvector DB (tables are truncated):
+docker build -f ../db.Dockerfile -t situaid-testdb ..
+docker run -d --rm --name situaid-test-db -e POSTGRES_USER=situaid \
+  -e POSTGRES_PASSWORD=situaid -e POSTGRES_DB=situaid -p 55432:5432 situaid-testdb
+SITUAID_TEST_DB=1 DATABASE_URL=postgresql://situaid:situaid@localhost:55432/situaid pytest tests
+```
 
 ---
 
@@ -133,6 +162,7 @@ Without the COG, `population_exposure` returns `"people": null` with the buffer 
 ```
 NASA FIRMS ──► ingest.py ──► PostGIS ──► GET /events ──► fire map layer
                 (30 min)         │
+                                 ├──► clustering.py ──► fire_incidents ──► GET /incidents
                                  ├──► embed_new_events (pgvector RAG)
                                  └──► alert dispatcher ──► Telegram
 
@@ -165,7 +195,8 @@ situAID/
 │   ├── db.py              # ORM models + init_db (extensions, tables)
 │   ├── gee.py             # Earth Engine init / ready / require
 │   ├── ingest.py          # FIRMS CSV fetcher + upsert
-│   ├── scheduler.py       # APScheduler: ingest → embed → dispatch
+│   ├── scheduler.py       # APScheduler: ingest → cluster → embed → dispatch
+│   ├── clustering.py      # Group FIRMS pixels into stable fire incidents
 │   ├── rag.py             # sentence-transformers + pgvector store/search
 │   ├── agent/
 │   │   ├── tools.py       # geocode, search_events, population_exposure, detect_flood, search_context

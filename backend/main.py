@@ -76,7 +76,7 @@ def get_events(
             id, hazard,
             ST_X(ST_Centroid(geom::geometry)) AS lon,
             ST_Y(ST_Centroid(geom::geometry)) AS lat,
-            detected_at, frp, confidence, source, props
+            detected_at, frp, confidence, source, props, incident_id
         FROM events
         WHERE {where}
         ORDER BY detected_at DESC
@@ -95,6 +95,7 @@ def get_events(
                 "frp": r["frp"],
                 "confidence": r["confidence"],
                 "source": r["source"],
+                "incident_id": r["incident_id"],
                 **(r["props"] or {}),
             },
         }
@@ -105,10 +106,67 @@ def get_events(
 
 @app.post("/ingest")
 def trigger_ingest():
-    """Manually trigger a FIRMS ingest (returns count of new events)."""
+    """Manually trigger a FIRMS ingest + fire clustering (returns counts)."""
+    from clustering import assign_incidents
     from ingest import ingest as run_ingest
     ids = run_ingest()
-    return {"inserted": len(ids)}
+    incidents = assign_incidents()
+    return {"inserted": len(ids), "incidents_updated": len(incidents)}
+
+
+@app.get("/incidents")
+def get_incidents(
+    hours: int = Query(48, ge=1, le=720),
+    bbox: Optional[str] = Query(None, description="w,s,e,n"),
+    min_frp: float = Query(0, ge=0),
+    db: Session = Depends(get_db),
+):
+    """GeoJSON of fire incidents (clustered FIRMS pixels), one feature per fire, as its extent."""
+    filters = [
+        "merged_into IS NULL",
+        "last_seen >= NOW() - (:hours * INTERVAL '1 hour')",
+        "COALESCE(max_frp, 0) >= :min_frp",
+    ]
+    params: dict = {"hours": hours, "min_frp": min_frp}
+    if bbox:
+        try:
+            w, s, e, n = [float(x) for x in bbox.split(",")]
+            filters.append("ST_Intersects(hull, ST_MakeEnvelope(:w, :s, :e, :n, 4326))")
+            params.update({"w": w, "s": s, "e": e, "n": n})
+        except ValueError:
+            pass
+
+    sql = text(f"""
+        SELECT id, first_seen, last_seen, pixel_count, max_frp, alerted_at,
+               ST_AsGeoJSON(hull)::json AS geometry,
+               ST_X(centroid) AS lon, ST_Y(centroid) AS lat
+        FROM fire_incidents
+        WHERE {" AND ".join(filters)}
+        ORDER BY max_frp DESC NULLS LAST
+        LIMIT 2000
+    """)
+    rows = db.execute(sql, params).mappings().all()
+    return {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": r["geometry"],
+                "properties": {
+                    "incident_id": r["id"],
+                    "hazard": "fire",
+                    "first_seen": r["first_seen"].isoformat(),
+                    "last_seen": r["last_seen"].isoformat(),
+                    "pixel_count": r["pixel_count"],
+                    "max_frp": r["max_frp"],
+                    "lon": r["lon"],
+                    "lat": r["lat"],
+                    "alerted": r["alerted_at"] is not None,
+                },
+            }
+            for r in rows
+        ],
+    }
 
 
 # ── LLM Agent (Phase 2) ───────────────────────────────────────────────────────
@@ -157,7 +215,7 @@ def get_alerts(
 ):
     """Return recent alerts joined with the event hazard type."""
     sql = text("""
-        SELECT a.id, a.event_id, a.sent_at, a.channel, a.message, e.hazard
+        SELECT a.id, a.event_id, a.incident_id, a.sent_at, a.channel, a.message, e.hazard
         FROM alerts a
         LEFT JOIN events e ON e.id = a.event_id
         ORDER BY a.sent_at DESC
@@ -169,6 +227,7 @@ def get_alerts(
             {
                 "id": r["id"],
                 "event_id": r["event_id"],
+                "incident_id": r["incident_id"],
                 "sent_at": r["sent_at"].isoformat() if r["sent_at"] else None,
                 "channel": r["channel"],
                 "message": r["message"],
