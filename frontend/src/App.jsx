@@ -1,813 +1,278 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import {
-  MapContainer,
-  TileLayer,
-  CircleMarker,
-  GeoJSON,
-  Popup,
-  useMap,
-} from "react-leaflet";
-import L from "leaflet";
-import "leaflet/dist/leaflet.css";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import "./theme.css";
+import Dashboard from "./Dashboard.jsx";
+import History from "./History.jsx";
+import { HAZARD_META, HAZARD_ORDER, HazardIcon, TimeSlider, useHazards } from "./hazards.jsx";
+import ChatDock from "./live/ChatDock.jsx";
+import LiveMap from "./live/LiveMap.jsx";
+import SimulateView from "./sim/SimulateView.jsx";
+import { Icon, Logo } from "./ui/icons.jsx";
+import Tour, { tourSeen } from "./ui/Tour.jsx";
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
+const VIEWS = [
+  ["live", "Live", "live"],
+  ["simulate", "Simulate", "simulate"],
+  ["dashboard", "Dashboard", "dashboard"],
+  ["history", "History", "history"],
+];
 
-// ── Color helpers ─────────────────────────────────────────────────────────────
-
-function frpColor(frp) {
-  if (!frp || frp < 10) return "#ffe066";
-  if (frp < 50) return "#ff8800";
-  if (frp < 150) return "#ff3300";
-  return "#990000";
-}
-function frpRadius(frp) {
-  if (!frp || frp < 10) return 5;
-  if (frp < 50) return 7;
-  if (frp < 150) return 9;
-  return 12;
-}
-
-// ── GeoJSON layer style by hazard type ───────────────────────────────────────
-
-function layerStyle(styleSpec) {
-  return (feature) => {
-    const type = styleSpec?.type || feature?.properties?.hazard;
-    if (type === "flood") {
-      return {
-        fillColor: "#1E90FF",
-        fillOpacity: 0.35,
-        color: "#005BBB",
-        weight: 1.5,
-      };
-    }
-    return {
-      fillColor: "#4488ff",
-      fillOpacity: 0.18,
-      color: "#2266dd",
-      weight: 2,
-      dashArray: "5 4",
-    };
+function useView() {
+  const read = () => {
+    const h = window.location.hash.replace("#", "");
+    return VIEWS.some(([id]) => id === h) ? h : h === "map" ? "live" : "live";
   };
+  const [view, setViewState] = useState(read);
+  const setView = useCallback((v) => {
+    setViewState(v);
+    window.history.replaceState(null, "", v === "live" ? "#" : `#${v}`);
+  }, []);
+  return [view, setView];
 }
 
-// ── Map child: fit bounds whenever agent layers change ────────────────────────
-
-function BoundsController({ agentLayers }) {
-  const map = useMap();
-  useEffect(() => {
-    if (!agentLayers.length) return;
-    const all = agentLayers.flatMap((l) => l.geojson?.features ?? []);
-    if (!all.length) return;
-    const bounds = L.geoJSON({ type: "FeatureCollection", features: all }).getBounds();
-    if (bounds.isValid()) map.fitBounds(bounds, { padding: [50, 50] });
-  }, [agentLayers, map]);
-  return null;
-}
-
-// ── Legend ────────────────────────────────────────────────────────────────────
-
-function Legend({ showFire, onToggleFire, showFlood, onToggleFlood, hasFlood }) {
-  const fireItems = [
-    { color: "#ffe066", label: "< 10 MW" },
-    { color: "#ff8800", label: "10–50 MW" },
-    { color: "#ff3300", label: "50–150 MW" },
-    { color: "#990000", label: "> 150 MW" },
-  ];
+function Rail({ view, setView, fireCount, onHelp }) {
   return (
-    <div style={S.legend}>
-      <div style={S.legendSectionHead}>
-        <span style={S.legendTitle}>Fire (FRP)</span>
-        <label style={S.legendToggle}>
-          <input
-            type="checkbox"
-            checked={showFire}
-            onChange={(e) => onToggleFire(e.target.checked)}
-          />
-          show
-        </label>
+    <nav aria-label="Views" style={{
+      width: 72, flexShrink: 0, display: "flex", flexDirection: "column", alignItems: "center",
+      padding: "16px 0", gap: 6, background: "var(--bg)", borderRight: "1px solid var(--line)", zIndex: 30,
+    }}>
+      <div style={{ marginBottom: 18 }} title="situAID"><Logo size={32} /></div>
+      {VIEWS.map(([id, label, icon]) => {
+        const active = view === id;
+        return (
+          <button key={id} data-tour={id === "simulate" ? "nav-simulate" : id === "dashboard" || id === "history" ? "nav-more" : undefined} onClick={() => setView(id)} aria-pressed={active} title={label} style={{
+            width: 56, padding: "9px 0 7px", borderRadius: 12, border: "1px solid transparent", cursor: "pointer",
+            background: active ? "rgba(227,195,157,0.14)" : "transparent",
+            borderColor: active ? "rgba(227,195,157,0.35)" : "transparent",
+            color: active ? "var(--accent)" : "var(--text-3)",
+            display: "flex", flexDirection: "column", alignItems: "center", gap: 5, transition: "all .15s",
+          }}>
+            <Icon name={icon} size={20} />
+            <span style={{ fontSize: 10, fontWeight: 600, letterSpacing: "0.02em" }}>{label}</span>
+          </button>
+        );
+      })}
+      <button onClick={onHelp} title="Guided tour" aria-label="Open the guided tour" data-tour="help" style={{
+        marginTop: "auto", marginBottom: 14, width: 34, height: 34, borderRadius: "50%", cursor: "pointer",
+        border: "1px solid var(--line-2)", background: "var(--panel-hi)", color: "var(--text-2)",
+        fontFamily: "var(--display)", fontWeight: 700, fontSize: 15,
+      }}>?</button>
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}
+           title={`${fireCount} satellite fire detections in the last 48 h`}>
+        <span className="live-dot" />
+        <span style={{ fontSize: 9.5, color: "var(--text-3)", letterSpacing: "0.08em" }}>LIVE</span>
       </div>
-      {fireItems.map((it) => (
-        <div key={it.label} style={S.legendRow}>
-          <span style={{ ...S.legendDot, background: it.color }} />
-          <span style={S.legendLabel}>{it.label}</span>
-        </div>
-      ))}
+    </nav>
+  );
+}
 
-      {hasFlood && (
-        <>
-          <div style={{ ...S.legendSectionHead, marginTop: 10 }}>
-            <span style={S.legendTitle}>Flood extent</span>
-            <label style={S.legendToggle}>
-              <input
-                type="checkbox"
-                checked={showFlood}
-                onChange={(e) => onToggleFlood(e.target.checked)}
-              />
-              show
-            </label>
-          </div>
-          <div style={S.legendRow}>
-            <span
-              style={{
-                ...S.legendDot,
-                background: "rgba(30,144,255,0.5)",
-                border: "1.5px solid #005BBB",
-                borderRadius: 2,
-              }}
-            />
-            <span style={S.legendLabel}>SAR-detected water</span>
-          </div>
-        </>
-      )}
+function Kpi({ value, unit, label }) {
+  return (
+    <div>
+      <div className="big-number" style={{ fontSize: 34 }}>{value}{unit && <small>{unit}</small>}</div>
+      <div className="eyebrow" style={{ marginTop: 6 }}>{label}</div>
     </div>
   );
 }
-
-// ── Chat content ──────────────────────────────────────────────────────────────
-
-function ChatContent({ messages, onSend, thinking }) {
-  const [input, setInput] = useState("");
-  const bottomRef = useRef(null);
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, thinking]);
-
-  const submit = () => {
-    const msg = input.trim();
-    if (!msg || thinking) return;
-    setInput("");
-    onSend(msg);
-  };
-
-  return (
-    <>
-      <div style={S.panelHeader}>
-        <div style={S.panelTitle}>Ask GeoSentinel</div>
-        <div style={S.panelHint}>
-          Try: "Map the flooding near Nowshera at the end of August 2025"
-        </div>
-      </div>
-
-      <div style={S.messageList}>
-        {messages.length === 0 && !thinking && (
-          <div style={S.emptyState}>
-            Ask about active fires, flood events, or population exposure.
-          </div>
-        )}
-
-        {messages.map((msg, i) => (
-          <div
-            key={i}
-            style={{
-              ...S.message,
-              ...(msg.role === "user" ? S.userMsg : S.assistantMsg),
-            }}
-          >
-            <div style={S.msgRole}>{msg.role === "user" ? "You" : "GeoSentinel"}</div>
-            <div style={S.msgText}>{msg.text}</div>
-            {msg.role === "assistant" && msg.layers?.length > 0 && (
-              <div style={S.mapTag}>
-                📍 {msg.layers.length} layer{msg.layers.length > 1 ? "s" : ""} added to map
-              </div>
-            )}
-          </div>
-        ))}
-
-        {thinking && (
-          <div style={{ ...S.message, ...S.assistantMsg }}>
-            <div style={S.msgRole}>GeoSentinel</div>
-            <div style={{ display: "flex", gap: 5, padding: "4px 0" }}>
-              {[0, 1, 2].map((i) => (
-                <span
-                  key={i}
-                  style={{
-                    width: 7,
-                    height: 7,
-                    borderRadius: "50%",
-                    background: "#666",
-                    display: "inline-block",
-                    animation: `bounce 1.2s ${i * 0.2}s infinite ease-in-out`,
-                  }}
-                />
-              ))}
-            </div>
-          </div>
-        )}
-
-        <div ref={bottomRef} />
-      </div>
-
-      <div style={S.inputArea}>
-        <input
-          id="chat-input"
-          name="chat-input"
-          style={S.input}
-          value={input}
-          placeholder="Ask about fires, floods, risk…"
-          disabled={thinking}
-          autoComplete="off"
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && submit()}
-        />
-        <button
-          style={{ ...S.sendBtn, opacity: !input.trim() || thinking ? 0.5 : 1 }}
-          disabled={!input.trim() || thinking}
-          onClick={submit}
-        >
-          {thinking ? "…" : "Send"}
-        </button>
-      </div>
-    </>
-  );
-}
-
-// ── Alerts feed ───────────────────────────────────────────────────────────────
-
-function AlertsFeed({ alerts, loading }) {
-  if (loading && !alerts.length) {
-    return <div style={{ ...S.emptyState, flex: 1 }}>Loading alerts…</div>;
-  }
-  if (!alerts.length) {
-    return (
-      <div style={{ ...S.emptyState, flex: 1 }}>
-        No alerts yet. Alerts fire when FRP ≥ ALERT_FRP_MIN or flood area ≥ ALERT_FLOOD_KM2_MIN.
-      </div>
-    );
-  }
-  return (
-    <div style={{ ...S.messageList, flex: 1 }}>
-      {alerts.map((a) => (
-        <div key={a.id} style={S.alertCard}>
-          <div style={S.alertCardHeader}>
-            <span style={S.alertIcon}>{a.hazard === "fire" ? "🔥" : "🌊"}</span>
-            <span style={S.alertHazardLabel}>
-              {a.hazard === "fire" ? "Fire Alert" : "Flood Alert"}
-            </span>
-            <span style={S.alertChannel}>{a.channel}</span>
-          </div>
-          <div style={S.alertMessage}>{a.message}</div>
-          <div style={S.alertTime}>
-            {a.sent_at ? new Date(a.sent_at).toLocaleString() : "—"}
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-// ── Root app ──────────────────────────────────────────────────────────────────
 
 export default function App() {
-  const [fireFeatures, setFireFeatures] = useState([]);
-  const [fireLoading, setFireLoading] = useState(false);
-  const [lastFetched, setLastFetched]  = useState("—");
+  const [view, setView] = useView();
+  const [tourOpen, setTourOpen] = useState(() => !tourSeen());
 
-  const [showFireLayer, setShowFireLayer]   = useState(true);
-  const [showFloodLayers, setShowFloodLayers] = useState(true);
+  // ── Live data ──
+  const [fires, setFires] = useState([]);
+  const [mapPeriod, setMapPeriod] = useState(null);
+  const [historyStartYear, setHistoryStartYear] = useState(2015);
+  const { features: hazards } = useHazards(mapPeriod);
+  const [hazardVisible, setHazardVisible] = useState({
+    earthquake: true, cyclone: true, flood: true, volcano: true, drought: true, wildfire: false,
+  });
+  const [showFires, setShowFires] = useState(true);
+  const [basemap, setBasemap] = useState("dark");
+  const [terrain3d, setTerrain3d] = useState(false);
+  const [flyTarget, setFlyTarget] = useState(null);
 
-  const [agentLayers, setAgentLayers] = useState([]);
-  const [agentLayerKey, setAgentLayerKey] = useState(0);
-  const [messages, setMessages] = useState([]);
-  const [thinking, setThinking] = useState(false);
-
-  const [activeTab, setActiveTab] = useState("chat");
-  const [alerts, setAlerts] = useState([]);
-  const [alertsLoading, setAlertsLoading] = useState(false);
-
-  // ── Fetch FIRMS fires ──
-
-  const fetchFires = useCallback(async () => {
-    setFireLoading(true);
-    try {
-      const res = await fetch(`${API}/events?hazard=fire&hours=48`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      setFireFeatures(data.features || []);
-      setLastFetched(new Date().toLocaleTimeString());
-    } catch (e) {
-      console.error("fetchFires:", e);
-    } finally {
-      setFireLoading(false);
-    }
+  useEffect(() => {
+    fetch(`${API}/health`).then((r) => r.json())
+      .then((h) => h.history?.start_year && setHistoryStartYear(h.history.start_year)).catch(() => {});
   }, []);
 
+  const fetchFires = useCallback(async () => {
+    try {
+      const res = await fetch(`${API}/events?hazard=fire&hours=48`);
+      if (res.ok) setFires((await res.json()).features || []);
+    } catch { /* keep the last set */ }
+  }, []);
   useEffect(() => {
     fetchFires();
     const id = setInterval(fetchFires, 5 * 60 * 1000);
     return () => clearInterval(id);
   }, [fetchFires]);
 
-  // ── Fetch alerts ──
-
-  const fetchAlerts = useCallback(async () => {
-    setAlertsLoading(true);
-    try {
-      const res = await fetch(`${API}/alerts`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      setAlerts(data.alerts || []);
-    } catch (e) {
-      console.error("fetchAlerts:", e);
-    } finally {
-      setAlertsLoading(false);
-    }
+  // ── Alerts ──
+  const [alerts, setAlerts] = useState([]);
+  const [alertsLoading, setAlertsLoading] = useState(false);
+  useEffect(() => {
+    const load = async () => {
+      setAlertsLoading(true);
+      try {
+        const res = await fetch(`${API}/alerts`);
+        if (res.ok) setAlerts((await res.json()).alerts || []);
+      } catch { /* ignore */ } finally { setAlertsLoading(false); }
+    };
+    load();
+    const id = setInterval(load, 60 * 1000);
+    return () => clearInterval(id);
   }, []);
 
-  useEffect(() => {
-    fetchAlerts();
-    const id = setInterval(fetchAlerts, 60 * 1000);
-    return () => clearInterval(id);
-  }, [fetchAlerts]);
+  // ── Chat ──
+  const [messages, setMessages] = useState([]);
+  const [thinking, setThinking] = useState(false);
+  const [agentLayers, setAgentLayers] = useState([]);
+  const [dockOpen, setDockOpen] = useState(() => window.innerWidth > 1280);
+  const [dockTab, setDockTab] = useState("chat");
+  const handleSend = useCallback(async (text) => {
+    const next = [...messages, { role: "user", text }];
+    setMessages(next);
+    setThinking(true);
+    try {
+      const res = await fetch(`${API}/chat`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: text, history: next.slice(0, -1).map((m) => ({ role: m.role, content: m.text })) }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const layers = data.map_layers ?? [];
+      setMessages((prev) => [...prev, { role: "assistant", text: data.answer, layers }]);
+      if (layers.length) setAgentLayers(layers);
+    } catch (e) {
+      setMessages((prev) => [...prev, { role: "assistant", text: `Error: ${e.message}`, layers: [] }]);
+    } finally {
+      setThinking(false);
+    }
+  }, [messages]);
 
-  // ── Chat / agent ──
+  // ── Navigation between views ──
+  const [simRequest, setSimRequest] = useState(null);
+  const [simMounted, setSimMounted] = useState(view === "simulate");
+  useEffect(() => { if (view === "simulate") setSimMounted(true); }, [view]);
 
-  const handleSend = useCallback(
-    async (text) => {
-      const next = [...messages, { role: "user", text }];
-      setMessages(next);
-      setThinking(true);
+  const focus = useCallback((target) => {
+    if (target?.lat == null) return;
+    setView("live");
+    setFlyTarget({ ...target, at: Date.now() });
+  }, [setView]);
+  const showPeriod = useCallback((period) => {
+    setMapPeriod(period);
+    if (period?.hazard) setHazardVisible((v) => ({ ...v, [period.hazard]: true }));
+    setView("live");
+  }, [setView]);
+  const focusEvent = useCallback((f) => {
+    const p = f.properties;
+    const d = new Date(p.started_at);
+    const start = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
+    const end = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
+    setMapPeriod({ start: start.toISOString().slice(0, 10), end: end.toISOString().slice(0, 10),
+                   label: start.toLocaleDateString(undefined, { month: "long", year: "numeric", timeZone: "UTC" }) });
+    setHazardVisible((v) => ({ ...v, [p.hazard]: true }));
+    const [lon, lat] = f.geometry.coordinates;
+    focus({ lat, lon, zoom: 7 });
+  }, [focus]);
+  const simulate = useCallback((p, at) => {
+    const kind = p.hazard === "earthquake" ? "earthquake" : p.hazard === "flood" ? "flood" : "wildfire";
+    const params = { lat: at.lat, lon: at.lon };
+    if (kind === "earthquake") Object.assign(params, { magnitude: Number(p.magnitude ?? p.severity ?? 6.5), depth_km: Number(p.depth_km ?? 10) });
+    if (kind === "flood") Object.assign(params, { max_rise_m: 6 });
+    if (kind === "wildfire") Object.assign(params, { hours: 24, fuel: "forest" });
+    setSimRequest({ kind, params, at: Date.now() });
+    setView("simulate");
+  }, [setView]);
 
-      const history = next.slice(0, -1).map((m) => ({
-        role: m.role,
-        content: m.text,
-      }));
-
-      try {
-        const res = await fetch(`${API}/chat`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: text, history }),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        const layers = data.map_layers ?? [];
-
-        setMessages((prev) => [
-          ...prev,
-          { role: "assistant", text: data.answer, layers },
-        ]);
-
-        if (layers.length) {
-          setAgentLayers(layers);
-          setAgentLayerKey((k) => k + 1);
-        }
-      } catch (e) {
-        setMessages((prev) => [
-          ...prev,
-          { role: "assistant", text: `Error: ${e.message}`, layers: [] },
-        ]);
-      } finally {
-        setThinking(false);
-      }
-    },
-    [messages]
-  );
-
-  const floodLayers    = agentLayers.filter((l) => l.style?.type === "flood");
-  const nonFloodLayers = agentLayers.filter((l) => l.style?.type !== "flood");
-  const hasFlood       = floodLayers.length > 0;
-
-  const statusText = fireLoading
-    ? "Loading…"
-    : `${fireFeatures.length} fire detections · ${lastFetched}`;
+  // ── Headline numbers ──
+  const counts = useMemo(() => {
+    const c = {};
+    for (const f of hazards) c[f.properties.hazard] = (c[f.properties.hazard] || 0) + 1;
+    return c;
+  }, [hazards]);
+  const major = hazards.filter((f) => ["orange", "red"].includes(f.properties.alert_level)).length;
 
   return (
-    <div style={S.root}>
-      {/* ── Header ── */}
-      <div style={S.header}>
-        <span style={S.logo}>situAID</span>
-        <span style={S.statusText}>{statusText}</span>
-        <button
-          style={{ ...S.headerBtn, marginLeft: "auto" }}
-          onClick={fetchFires}
-          disabled={fireLoading}
-        >
-          Refresh
-        </button>
-      </div>
+    <div style={{ display: "flex", height: "100vh", width: "100vw", overflow: "hidden", background: "var(--bg)" }}>
+      <Rail view={view} setView={setView} fireCount={fires.length} onHelp={() => setTourOpen(true)} />
+      <main style={{ position: "relative", flex: 1, overflow: "hidden" }}>
+        {/* Live map stays mounted so it keeps its view and layers */}
+        <div data-tour="map" style={{ position: "absolute", inset: 0, visibility: view === "live" ? "visible" : "hidden" }}>
+          <LiveMap hazards={hazards} hazardVisible={hazardVisible} fires={fires} showFires={showFires && !mapPeriod}
+                   agentLayers={agentLayers} flyTarget={flyTarget} basemap={basemap} terrain3d={terrain3d}
+                   onSimulate={simulate} />
 
-      {/* ── Body: map + right panel ── */}
-      <div style={S.body}>
-        {/* ── Map pane ── */}
-        <div style={S.mapPane}>
-          <MapContainer center={[30, 0]} zoom={3} style={S.map} zoomControl>
-            <TileLayer
-              url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
-              attribution="Tiles &copy; Esri"
-              maxZoom={19}
-            />
-
-            {showFireLayer &&
-              fireFeatures.map((f) => {
-                const { id, frp, confidence, source, detected_at } = f.properties;
-                const [lon, lat] = f.geometry.coordinates;
-                return (
-                  <CircleMarker
-                    key={id}
-                    center={[lat, lon]}
-                    radius={frpRadius(frp)}
-                    pathOptions={{
-                      color: "#000",
-                      weight: 0.5,
-                      fillColor: frpColor(frp),
-                      fillOpacity: 0.85,
-                    }}
-                  >
-                    <Popup>
-                      <div style={S.popup}>
-                        <strong>🔥 Fire Detection</strong>
-                        <div><b>Date:</b> {new Date(detected_at).toLocaleString()}</div>
-                        <div><b>FRP:</b> {frp ? `${frp.toFixed(1)} MW` : "N/A"}</div>
-                        <div><b>Confidence:</b> {confidence || "—"}</div>
-                        <div><b>Sensor:</b> {source}</div>
-                      </div>
-                    </Popup>
-                  </CircleMarker>
-                );
-              })}
-
-            {nonFloodLayers.map((layer, i) => (
-              <GeoJSON
-                key={`${agentLayerKey}-nf-${i}`}
-                data={layer.geojson}
-                pointToLayer={(feature, latlng) => {
-                  const frp = feature.properties?.frp;
-                  return L.circleMarker(latlng, {
-                    radius: frpRadius(frp),
-                    fillColor: frpColor(frp),
-                    color: "#fff",
-                    weight: 1.5,
-                    fillOpacity: 0.9,
-                  });
-                }}
-                style={layerStyle(layer.style)}
-                onEachFeature={(feature, leafletLayer) => {
-                  const p = feature.properties ?? {};
-                  if (p.radius_km !== undefined) {
-                    leafletLayer.bindPopup(
-                      `<b>Population buffer</b><br/>` +
-                      `Radius: ${p.radius_km} km<br/>` +
-                      `Est. population: ${p.people != null ? p.people.toLocaleString() : "N/A"}`
-                    );
-                  } else if (p.frp !== undefined) {
-                    leafletLayer.bindPopup(
-                      `<b>🔥 Fire detection</b><br/>` +
-                      `${new Date(p.detected_at).toLocaleString()}<br/>` +
-                      `FRP: ${p.frp != null ? `${p.frp.toFixed(1)} MW` : "N/A"} · ${p.source}`
-                    );
-                  }
-                }}
-              />
-            ))}
-
-            {showFloodLayers &&
-              floodLayers.map((layer, i) => (
-                <GeoJSON
-                  key={`${agentLayerKey}-fl-${i}`}
-                  data={layer.geojson}
-                  style={layerStyle(layer.style)}
-                  onEachFeature={(feature, leafletLayer) => {
-                    const p = feature.properties ?? {};
-                    leafletLayer.bindPopup(
-                      `<b>🌊 Flood Extent</b><br/>` +
-                      `Area: ~${p.area_km2} km²<br/>` +
-                      `Post-event: ${p.post_date ?? "—"}<br/>` +
-                      `Source: Sentinel-1 SAR (GEE)`
-                    );
-                  }}
-                />
-              ))}
-
-            <BoundsController agentLayers={agentLayers} />
-          </MapContainer>
-
-          <Legend
-            showFire={showFireLayer}
-            onToggleFire={setShowFireLayer}
-            showFlood={showFloodLayers}
-            onToggleFlood={setShowFloodLayers}
-            hasFlood={hasFlood}
-          />
-        </div>
-
-        {/* ── Right panel: Chat + Alerts tabs ── */}
-        <div style={S.rightPanel}>
-          {/* Tab bar */}
-          <div style={S.tabBar}>
-            <button
-              style={{ ...S.tab, ...(activeTab === "chat" ? S.tabActive : {}) }}
-              onClick={() => setActiveTab("chat")}
-            >
-              Chat
-            </button>
-            <button
-              style={{ ...S.tab, ...(activeTab === "alerts" ? S.tabActive : {}), position: "relative" }}
-              onClick={() => setActiveTab("alerts")}
-            >
-              Alerts
-              {alerts.length > 0 && (
-                <span style={S.alertBadge}>{alerts.length}</span>
-              )}
-            </button>
+          {/* Headline */}
+          <div className="glass" data-tour="kpis" style={{ position: "absolute", top: 16, left: 16, zIndex: 10,
+                        padding: "16px 22px 18px", pointerEvents: "none" }}>
+            <div className="eyebrow" style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--accent)" }}>
+              {mapPeriod ? <Icon name="history" size={13} /> : <span className="live-dot" />}
+              {mapPeriod ? `Archive · ${mapPeriod.label}` : "Live · worldwide"}
+            </div>
+            <div className="big-number" style={{ fontSize: 26, margin: "8px 0 16px" }}>
+              {mapPeriod ? "What happened" : "Global situation"}
+            </div>
+            <div style={{ display: "flex", gap: 30 }}>
+              <Kpi value={major} label="Orange / Red" />
+              <Kpi value={counts.earthquake || 0} label={mapPeriod ? "Earthquakes M5+" : "Earthquakes · 7 d"} />
+              <Kpi value={(counts.cyclone || 0) + (counts.flood || 0)} label="Cyclones & floods" />
+              {!mapPeriod && <Kpi value={fires.length.toLocaleString()} label="Fire detections · 48 h" />}
+            </div>
           </div>
 
-          {/* Tab content */}
-          {activeTab === "chat" ? (
-            <ChatContent
-              messages={messages}
-              onSend={handleSend}
-              thinking={thinking}
-            />
-          ) : (
-            <AlertsFeed alerts={alerts} loading={alertsLoading} />
-          )}
-        </div>
-      </div>
+          {/* Layers */}
+          <div className="glass" data-tour="layers" style={{ position: "absolute", left: 16, bottom: 16, width: 248, padding: 12, zIndex: 10 }}>
+            <div className="eyebrow" style={{ padding: "2px 4px 8px" }}>Layers</div>
+            {HAZARD_ORDER.map((h) => (
+              <button key={h} className="chip-toggle" aria-pressed={!!hazardVisible[h]}
+                      onClick={() => setHazardVisible((v) => ({ ...v, [h]: !v[h] }))}>
+                <HazardIcon hazard={h} size={16} /> {HAZARD_META[h].label}
+                <span className="count">{counts[h] || 0}</span>
+              </button>
+            ))}
+            <button className="chip-toggle" aria-pressed={showFires && !mapPeriod} disabled={!!mapPeriod}
+                    onClick={() => setShowFires((v) => !v)}>
+              <span className="dot" style={{ background: "var(--fire)", boxShadow: "0 0 10px var(--fire)" }} />
+              Satellite fires <span className="count">{mapPeriod ? "live only" : fires.length.toLocaleString()}</span>
+            </button>
+            <div style={{ display: "flex", gap: 4, marginTop: 10, flexWrap: "wrap" }}>
+              <button className={`pill ${basemap === "dark" ? "active" : ""}`} onClick={() => setBasemap("dark")}>Relief</button>
+              <button className={`pill ${basemap === "satellite" ? "active" : ""}`} onClick={() => setBasemap("satellite")}>Satellite</button>
+              <button className={`pill ${terrain3d ? "active" : ""}`} onClick={() => setTerrain3d((v) => !v)} title="3D terrain (tilt with right-drag)">
+                <Icon name="mountain" size={13} /> 3D
+              </button>
+            </div>
+          </div>
 
-      <style>{KEYFRAMES}</style>
+          <TimeSlider tourId="timeslider" period={mapPeriod} onChange={setMapPeriod} startYear={historyStartYear}
+                      style={{ position: "absolute", left: "50%", transform: "translateX(-50%)", bottom: 16,
+                               width: "min(560px, calc(100% - 700px))", minWidth: 380, zIndex: 10 }} />
+
+          {!dockOpen && (
+            <button className="pill accent" data-tour="chat" style={{ position: "absolute", top: 20, right: 20, zIndex: 20, height: 36 }}
+                    onClick={() => setDockOpen(true)}>
+              <Icon name="chat" size={15} /> Ask situAID {alerts.length > 0 && <span style={{ opacity: 0.7 }}>· {alerts.length} alerts</span>}
+            </button>
+          )}
+          <ChatDock open={dockOpen} onClose={() => setDockOpen(false)} tab={dockTab} setTab={setDockTab}
+                    messages={messages} onSend={handleSend} thinking={thinking}
+                    alerts={alerts} alertsLoading={alertsLoading} />
+        </div>
+
+        {simMounted && (
+          <div style={{ position: "absolute", inset: 0, display: view === "simulate" ? "block" : "none" }}>
+            <SimulateView request={simRequest} />
+          </div>
+        )}
+        {view === "dashboard" && <Dashboard onFocusFire={(f) => { setMapPeriod(null); focus({ ...f, zoom: 9 }); }} />}
+        {view === "history" && <History onFocusEvent={focusEvent} onShowPeriod={showPeriod} />}
+      </main>
+      <Tour open={tourOpen} onClose={() => setTourOpen(false)} setView={setView}
+            onTrySimulation={() => setView("simulate")} />
     </div>
   );
 }
-
-// ── Styles ────────────────────────────────────────────────────────────────────
-
-const KEYFRAMES = `
-  @keyframes bounce {
-    0%, 80%, 100% { transform: translateY(0); opacity: 0.4; }
-    40% { transform: translateY(-6px); opacity: 1; }
-  }
-`;
-
-const FONT    = "'Segoe UI', system-ui, sans-serif";
-const BG      = "#0f0f14";
-const SURFACE = "rgba(20,20,28,0.92)";
-const BORDER  = "rgba(255,255,255,0.08)";
-const ACCENT  = "#ff8800";
-
-const S = {
-  root: {
-    height: "100vh",
-    width: "100vw",
-    display: "flex",
-    flexDirection: "column",
-    fontFamily: FONT,
-    background: BG,
-    overflow: "hidden",
-  },
-
-  header: {
-    height: 48,
-    flexShrink: 0,
-    display: "flex",
-    alignItems: "center",
-    gap: 14,
-    padding: "0 20px",
-    background: SURFACE,
-    backdropFilter: "blur(8px)",
-    borderBottom: `1px solid ${BORDER}`,
-    color: "#eee",
-  },
-  logo: { fontWeight: 700, fontSize: 17, letterSpacing: 1, color: ACCENT },
-  statusText: { fontSize: 12, color: "#888" },
-  headerBtn: {
-    background: "rgba(255,255,255,0.08)",
-    color: "#ccc",
-    border: `1px solid ${BORDER}`,
-    borderRadius: 5,
-    padding: "4px 12px",
-    fontSize: 12,
-    cursor: "pointer",
-  },
-
-  body: { flex: 1, display: "flex", overflow: "hidden" },
-
-  mapPane: { flex: 1, position: "relative", overflow: "hidden" },
-  map: { position: "absolute", inset: 0 },
-
-  // ── Legend
-  legend: {
-    position: "absolute",
-    bottom: 24,
-    left: 12,
-    zIndex: 1000,
-    background: SURFACE,
-    backdropFilter: "blur(6px)",
-    color: "#eee",
-    borderRadius: 8,
-    padding: "10px 14px",
-    border: `1px solid ${BORDER}`,
-    minWidth: 160,
-  },
-  legendSectionHead: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    marginBottom: 7,
-  },
-  legendTitle: {
-    fontWeight: 600,
-    fontSize: 10,
-    textTransform: "uppercase",
-    letterSpacing: 1,
-    color: "#666",
-  },
-  legendToggle: {
-    display: "flex",
-    alignItems: "center",
-    gap: 4,
-    fontSize: 10,
-    color: "#555",
-    cursor: "pointer",
-  },
-  legendRow: { display: "flex", alignItems: "center", gap: 8, marginBottom: 5 },
-  legendDot: {
-    width: 11,
-    height: 11,
-    borderRadius: "50%",
-    border: "1px solid rgba(0,0,0,0.4)",
-    flexShrink: 0,
-  },
-  legendLabel: { fontSize: 11 },
-
-  // ── Right panel (wraps tabs + content)
-  rightPanel: {
-    width: 380,
-    flexShrink: 0,
-    display: "flex",
-    flexDirection: "column",
-    background: "#13131a",
-    borderLeft: `1px solid ${BORDER}`,
-  },
-
-  // ── Tab bar
-  tabBar: {
-    display: "flex",
-    borderBottom: `1px solid ${BORDER}`,
-    flexShrink: 0,
-  },
-  tab: {
-    flex: 1,
-    padding: "10px 0",
-    background: "transparent",
-    border: "none",
-    borderBottom: "2px solid transparent",
-    color: "#555",
-    fontSize: 13,
-    fontWeight: 600,
-    cursor: "pointer",
-    fontFamily: FONT,
-    transition: "color 0.15s",
-  },
-  tabActive: {
-    color: ACCENT,
-    borderBottom: `2px solid ${ACCENT}`,
-  },
-  alertBadge: {
-    position: "absolute",
-    top: 6,
-    right: 24,
-    background: ACCENT,
-    color: "#000",
-    borderRadius: 9,
-    fontSize: 10,
-    fontWeight: 700,
-    padding: "1px 5px",
-    lineHeight: 1.4,
-  },
-
-  // ── Chat panel header
-  panelHeader: {
-    padding: "14px 16px 10px",
-    borderBottom: `1px solid ${BORDER}`,
-    flexShrink: 0,
-  },
-  panelTitle: { fontWeight: 700, fontSize: 14, color: "#ddd", marginBottom: 4 },
-  panelHint: { fontSize: 11, color: "#555", fontStyle: "italic" },
-
-  messageList: {
-    flex: 1,
-    overflowY: "auto",
-    padding: "12px 14px",
-    display: "flex",
-    flexDirection: "column",
-    gap: 10,
-  },
-  emptyState: {
-    color: "#444",
-    fontSize: 13,
-    textAlign: "center",
-    marginTop: 40,
-    lineHeight: 1.7,
-    padding: "0 20px",
-  },
-
-  message: {
-    padding: "10px 12px",
-    borderRadius: 8,
-    fontSize: 13,
-    lineHeight: 1.55,
-    maxWidth: "100%",
-  },
-  userMsg: {
-    background: "rgba(255,136,0,0.12)",
-    border: "1px solid rgba(255,136,0,0.2)",
-    alignSelf: "flex-end",
-    marginLeft: 20,
-  },
-  assistantMsg: {
-    background: "rgba(255,255,255,0.04)",
-    border: `1px solid ${BORDER}`,
-    alignSelf: "flex-start",
-    marginRight: 20,
-  },
-  msgRole: {
-    fontSize: 10,
-    fontWeight: 700,
-    textTransform: "uppercase",
-    letterSpacing: 0.8,
-    color: "#555",
-    marginBottom: 5,
-  },
-  msgText: { color: "#ccc", whiteSpace: "pre-wrap" },
-  mapTag: { marginTop: 8, fontSize: 11, color: "#4488ff", fontStyle: "italic" },
-
-  inputArea: {
-    padding: "12px 14px",
-    borderTop: `1px solid ${BORDER}`,
-    display: "flex",
-    gap: 8,
-    flexShrink: 0,
-  },
-  input: {
-    flex: 1,
-    background: "rgba(255,255,255,0.06)",
-    border: `1px solid ${BORDER}`,
-    borderRadius: 6,
-    color: "#ddd",
-    fontSize: 13,
-    padding: "8px 12px",
-    outline: "none",
-  },
-  sendBtn: {
-    background: ACCENT,
-    color: "#000",
-    border: "none",
-    borderRadius: 6,
-    padding: "8px 16px",
-    fontWeight: 700,
-    fontSize: 13,
-    cursor: "pointer",
-    flexShrink: 0,
-  },
-
-  // ── Alert cards
-  alertCard: {
-    background: "rgba(255,255,255,0.04)",
-    border: `1px solid ${BORDER}`,
-    borderRadius: 8,
-    padding: "10px 12px",
-    display: "flex",
-    flexDirection: "column",
-    gap: 6,
-  },
-  alertCardHeader: {
-    display: "flex",
-    alignItems: "center",
-    gap: 6,
-  },
-  alertIcon: { fontSize: 15 },
-  alertHazardLabel: {
-    fontWeight: 700,
-    fontSize: 12,
-    color: "#ddd",
-    flex: 1,
-  },
-  alertChannel: {
-    fontSize: 10,
-    color: "#555",
-    background: "rgba(255,255,255,0.06)",
-    borderRadius: 4,
-    padding: "1px 6px",
-    textTransform: "uppercase",
-    letterSpacing: 0.5,
-  },
-  alertMessage: {
-    fontSize: 12,
-    color: "#aaa",
-    lineHeight: 1.5,
-  },
-  alertTime: {
-    fontSize: 10,
-    color: "#555",
-  },
-
-  popup: {
-    display: "flex",
-    flexDirection: "column",
-    gap: 3,
-    fontSize: 13,
-    lineHeight: 1.5,
-    minWidth: 180,
-  },
-};
