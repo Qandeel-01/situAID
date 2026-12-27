@@ -4,6 +4,7 @@ from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -11,6 +12,10 @@ from sqlalchemy.orm import Session
 import gee
 import scheduler
 from db import get_db, init_db
+import history
+import httpx
+from sim import run as sim_run
+from hazards import HAZARD_TYPES, query_hazards
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger(__name__)
@@ -27,6 +32,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="situAID backend", lifespan=lifespan)
 
+app.add_middleware(GZipMiddleware, minimum_size=2000)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -39,7 +45,15 @@ app.add_middleware(
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "gee": gee.ready(), "ingest": scheduler.status()}
+    import llm
+    return {
+        "status": "ok",
+        "gee": gee.ready(),
+        "llm": llm.describe(),
+        "ingest": scheduler.status(),
+        "hazard_feeds": scheduler.hazard_status(),
+        "history": history.status(),
+    }
 
 
 # ── Events (Phase 1) ──────────────────────────────────────────────────────────
@@ -209,6 +223,322 @@ def store_doc(req: DocRequest):
         return {"error": str(exc)}
 
 
+# ── Multi-hazard events (USGS, GDACS, FIRMS) ─────────────────────────────────
+
+def _iso(v):
+    return v.isoformat() if hasattr(v, "isoformat") else v
+
+
+@app.get("/hazards")
+def get_hazards(
+    hazard: Optional[str] = Query(None, description="comma list: " + ",".join(HAZARD_TYPES)),
+    days: int = Query(7, ge=1, le=365),
+    min_alert: Optional[str] = Query(None, description="green | orange | red"),
+    bbox: Optional[str] = Query(None, description="w,s,e,n"),
+    current_only: bool = Query(True),
+    include_fires: bool = Query(True, description="include FIRMS fire incidents as wildfires"),
+    footprints: bool = Query(False, description="include footprint polygons"),
+    db: Session = Depends(get_db),
+):
+    """GeoJSON of disasters from USGS, GDACS and FIRMS: one point feature per event."""
+    box = None
+    if bbox:
+        try:
+            box = [float(x) for x in bbox.split(",")]
+        except ValueError:
+            box = None
+    rows = query_hazards(
+        db, hazard.split(",") if hazard else None, days, min_alert, box,
+        current_only, include_fires, footprints,
+    )
+    return {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [r["lon"], r["lat"]]},
+                "properties": {
+                    **{k: _iso(v) for k, v in r.items() if k not in ("lon", "lat", "props")},
+                    **(r["props"] or {}),
+                },
+            }
+            for r in rows
+        ],
+    }
+
+
+# ── History (worldwide archive) ──────────────────────────────────────────────
+
+def _history_filters(hazard, start, end, country, bbox, min_alert) -> dict:
+    box = None
+    if bbox:
+        try:
+            box = [float(x) for x in bbox.split(",")]
+        except ValueError:
+            box = None
+    return {
+        "hazards": hazard.split(",") if hazard else None,
+        "start": start, "end": end, "country": country, "bbox": box, "min_alert": min_alert,
+    }
+
+
+@app.get("/history/summary")
+def history_summary(
+    group: str = Query("year", description="year | month | week"),
+    hazard: Optional[str] = Query(None), start: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end: Optional[str] = Query(None), country: Optional[str] = Query(None),
+    bbox: Optional[str] = Query(None), min_alert: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Disaster counts per period and type (with Orange/Red counts), worldwide or filtered."""
+    return {
+        "coverage": history.coverage(db),
+        "rows": history.summary(db, group, **_history_filters(hazard, start, end, country, bbox, min_alert)),
+    }
+
+
+@app.get("/history/events")
+def history_events(
+    hazard: Optional[str] = Query(None), start: Optional[str] = Query(None),
+    end: Optional[str] = Query(None), country: Optional[str] = Query(None),
+    bbox: Optional[str] = Query(None), min_alert: Optional[str] = Query(None),
+    order: str = Query("severity", description="severity | date"),
+    limit: int = Query(500, ge=1, le=5000),
+    db: Session = Depends(get_db),
+):
+    """GeoJSON of past disasters in a range: most severe first, or newest first."""
+    rows = history.events(db, order, limit, **_history_filters(hazard, start, end, country, bbox, min_alert))
+    return {
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature",
+             "geometry": {"type": "Point", "coordinates": [r["lon"], r["lat"]]},
+             "properties": {**{k: _iso(v) for k, v in r.items() if k not in ("lon", "lat", "props")},
+                            **(r["props"] or {})}}
+            for r in rows
+        ],
+    }
+
+
+@app.get("/history/anomalies")
+def history_anomalies(
+    days: int = Query(30, ge=7, le=365),
+    hazard: Optional[str] = Query(None), country: Optional[str] = Query(None),
+    bbox: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """'Is this normal?': last N days vs the same window in previous years, per type."""
+    f = _history_filters(hazard, None, None, country, bbox, None)
+    f.pop("start"), f.pop("end")
+    return {"anomalies": history.anomalies(db, days, **f), "coverage": history.coverage(db)}
+
+
+# ── Simulations ───────────────────────────────────────────────────────────────
+
+def _sim(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Terrain or weather service unavailable: {exc}")
+
+
+@app.get("/simulate/earthquake")
+def simulate_earthquake(lat: float = Query(..., ge=-85, le=85), lon: float = Query(..., ge=-180, le=180),
+                        magnitude: float = Query(..., ge=4.0, le=9.6), depth_km: float = Query(10, ge=0, le=700),
+                        db: Session = Depends(get_db)):
+    """Shaking intensity and P/S wave arrival for a scenario earthquake."""
+    return _sim(sim_run.earthquake, db, lon, lat, magnitude, depth_km)
+
+
+@app.get("/simulate/wildfire")
+def simulate_wildfire(lat: float = Query(..., ge=-85, le=85), lon: float = Query(..., ge=-180, le=180),
+                      hours: int = Query(24, ge=1, le=48), fuel: str = Query("grass", pattern="^(grass|forest)$"),
+                      curing_pct: float = Query(90, ge=20, le=100), drought_factor: float = Query(10, ge=1, le=10),
+                      fuel_t_ha: float = Query(15, ge=2, le=40),
+                      wind_kmh: Optional[float] = Query(None, ge=0, le=150),
+                      wind_from_deg: Optional[float] = Query(None, ge=0, le=360),
+                      temp_c: Optional[float] = Query(None, ge=-20, le=55),
+                      rh: Optional[float] = Query(None, ge=1, le=100),
+                      db: Session = Depends(get_db)):
+    """Fire spread from an ignition point: forecast weather, or a set wind/temperature/humidity."""
+    return _sim(sim_run.wildfire, db, lon, lat, hours, fuel, curing_pct, drought_factor, fuel_t_ha,
+                wind_kmh, wind_from_deg, temp_c, rh)
+
+
+@app.get("/simulate/flood")
+def simulate_flood(lat: float = Query(..., ge=-85, le=85), lon: float = Query(..., ge=-180, le=180),
+                   max_rise_m: float = Query(8, ge=0.5, le=30), half_km: float = Query(15, ge=3, le=60),
+                   db: Session = Depends(get_db)):
+    """Which ground floods first as water rises from a river point or the sea."""
+    return _sim(sim_run.flood, db, lon, lat, max_rise_m, half_km)
+
+
+@app.get("/simulate/scenarios")
+def simulate_scenarios(db: Session = Depends(get_db)):
+    """Ready-made scenarios from live data and the archive."""
+    out = []
+    q = db.execute(text("""
+        SELECT title, severity, COALESCE((props->>'depth_km')::float, 10) AS depth,
+               ST_X(centroid) AS lon, ST_Y(centroid) AS lat, started_at
+        FROM hazard_events
+        WHERE hazard = 'earthquake' AND started_at >= NOW() - INTERVAL '7 days'
+        ORDER BY severity DESC NULLS LAST LIMIT 1
+    """)).mappings().first()
+    if q:
+        out.append({"kind": "earthquake", "group": "Live", "title": q["title"],
+                    "params": {"lat": q["lat"], "lon": q["lon"], "magnitude": q["severity"], "depth_km": q["depth"]}})
+    f = db.execute(text("""
+        SELECT id, max_frp, ST_Y(centroid) AS lat, ST_X(centroid) AS lon, last_seen
+        FROM fire_incidents
+        WHERE merged_into IS NULL AND last_seen >= NOW() - INTERVAL '48 hours'
+        ORDER BY max_frp DESC NULLS LAST LIMIT 1
+    """)).mappings().first() if _has_table(db, "fire_incidents") else None
+    if f:
+        out.append({"kind": "wildfire", "group": "Live",
+                    "title": f"Largest active fire ({round(f['max_frp'] or 0)} MW)",
+                    "params": {"lat": f["lat"], "lon": f["lon"], "hours": 24, "fuel": "forest"}})
+    fl = db.execute(text("""
+        SELECT title, ST_X(centroid) AS lon, ST_Y(centroid) AS lat
+        FROM hazard_events WHERE hazard = 'flood' AND is_current
+        ORDER BY CASE alert_level WHEN 'red' THEN 0 WHEN 'orange' THEN 1 ELSE 2 END, started_at DESC LIMIT 1
+    """)).mappings().first()
+    if fl:
+        out.append({"kind": "flood", "group": "Live", "title": fl["title"],
+                    "params": {"lat": fl["lat"], "lon": fl["lon"], "max_rise_m": 6}})
+    # Well-known places to explore the models (coordinates only; the run uses real terrain)
+    out += [
+        {"kind": "earthquake", "group": "Historical", "title": "Kahramanmaraş, Türkiye · M7.8 · 6 Feb 2023",
+         "params": {"lat": 37.226, "lon": 37.014, "magnitude": 7.8, "depth_km": 10}},
+        {"kind": "earthquake", "group": "What if", "title": "M7.5 under Karachi",
+         "params": {"lat": 24.86, "lon": 67.01, "magnitude": 7.5, "depth_km": 15}},
+        {"kind": "wildfire", "group": "What if", "title": "Grass fire east of Kamloops, BC · hot dry day",
+         "params": {"lat": 50.70, "lon": -120.15, "hours": 12, "fuel": "grass",
+                    "wind_kmh": 35, "wind_from_deg": 250, "temp_c": 34, "rh": 15}},
+        {"kind": "wildfire", "group": "What if", "title": "Forest fire on Mount Penteli, Athens · 'meltemi' day",
+         "params": {"lat": 38.07, "lon": 23.88, "hours": 12, "fuel": "forest",
+                    "wind_kmh": 50, "wind_from_deg": 300, "temp_c": 38, "rh": 12}},
+        {"kind": "flood", "group": "What if", "title": "Indus rising at Sukkur, Pakistan",
+         "params": {"lat": 27.70, "lon": 68.86, "max_rise_m": 6, "half_km": 25}},
+        {"kind": "flood", "group": "What if", "title": "Storm surge on the Ganges delta, Bangladesh",
+         "params": {"lat": 21.75, "lon": 89.6, "max_rise_m": 5, "half_km": 40}},
+    ]
+    return {"scenarios": out}
+
+
+def _has_table(db, name: str) -> bool:
+    return bool(db.execute(text("SELECT to_regclass(:n) IS NOT NULL"), {"n": name}).scalar())
+
+
+# ── Dashboard stats ───────────────────────────────────────────────────────────
+
+@app.get("/stats")
+def get_stats(
+    days: int = Query(7, ge=1, le=90),
+    db: Session = Depends(get_db),
+):
+    """
+    Headline numbers and per-day counts for the dashboard.
+    Days are UTC calendar days, oldest first, zero-filled, ending today.
+    """
+    kpis = db.execute(text("""
+        SELECT
+            (SELECT COUNT(*) FROM fire_incidents
+              WHERE merged_into IS NULL AND last_seen >= NOW() - INTERVAL '24 hours')
+                AS active_fires_24h,
+            (SELECT COUNT(*) FROM fire_incidents
+              WHERE merged_into IS NULL AND first_seen >= NOW() - INTERVAL '24 hours')
+                AS new_fires_24h,
+            (SELECT COUNT(*) FROM events
+              WHERE hazard = 'fire' AND detected_at >= NOW() - INTERVAL '24 hours')
+                AS detections_24h,
+            (SELECT COUNT(*) FROM alerts WHERE sent_at >= NOW() - INTERVAL '24 hours')
+                AS alerts_24h,
+            (SELECT COUNT(*) FROM events
+              WHERE hazard = 'flood' AND ingested_at >= NOW() - INTERVAL '30 days')
+                AS floods_30d
+    """)).mappings().one()
+
+    strongest = db.execute(text("""
+        SELECT id, max_frp, pixel_count, last_seen,
+               ST_X(centroid) AS lon, ST_Y(centroid) AS lat
+        FROM fire_incidents
+        WHERE merged_into IS NULL AND last_seen >= NOW() - INTERVAL '24 hours'
+        ORDER BY max_frp DESC NULLS LAST
+        LIMIT 1
+    """)).mappings().first()
+
+    daily = db.execute(text("""
+        WITH bounds AS (
+            -- Midnight UTC at the start of the first day, as an absolute timestamp
+            SELECT (((NOW() AT TIME ZONE 'UTC')::date - (:days - 1))::timestamp
+                    AT TIME ZONE 'UTC') AS start_ts
+        ),
+        d AS (
+            SELECT generate_series(
+                (NOW() AT TIME ZONE 'UTC')::date - (:days - 1),
+                (NOW() AT TIME ZONE 'UTC')::date,
+                INTERVAL '1 day'
+            )::date AS day
+        ),
+        det AS (
+            SELECT (detected_at AT TIME ZONE 'UTC')::date AS day, COUNT(*) AS n
+            FROM events
+            WHERE hazard = 'fire'
+              AND detected_at >= (SELECT start_ts FROM bounds)
+            GROUP BY 1
+        ),
+        inc AS (
+            SELECT (first_seen AT TIME ZONE 'UTC')::date AS day, COUNT(*) AS n
+            FROM fire_incidents
+            WHERE merged_into IS NULL
+              AND first_seen >= (SELECT start_ts FROM bounds)
+            GROUP BY 1
+        )
+        SELECT d.day, COALESCE(det.n, 0) AS detections, COALESCE(inc.n, 0) AS new_fires
+        FROM d
+        LEFT JOIN det USING (day)
+        LEFT JOIN inc USING (day)
+        ORDER BY d.day
+    """), {"days": days}).mappings().all()
+
+    by_type = db.execute(text("""
+        SELECT hazard,
+               COUNT(*)                                     AS total,
+               COUNT(*) FILTER (WHERE alert_level = 'orange') AS orange,
+               COUNT(*) FILTER (WHERE alert_level = 'red')    AS red
+        FROM hazard_events
+        WHERE is_current AND COALESCE(ended_at, started_at) >= NOW() - INTERVAL '7 days'
+        GROUP BY hazard
+    """)).mappings().all()
+    hazards_7d = {h: {"total": 0, "orange": 0, "red": 0} for h in HAZARD_TYPES}
+    for r in by_type:
+        hazards_7d[r["hazard"]] = {"total": int(r["total"]), "orange": int(r["orange"]), "red": int(r["red"])}
+    hazards_7d["wildfire"]["firms_active_24h"] = int(kpis["active_fires_24h"])
+
+    return {
+        "hazards_7d": hazards_7d,
+        "kpis": {k: int(v) for k, v in kpis.items()},
+        "strongest_fire": (
+            {
+                "incident_id": strongest["id"],
+                "max_frp": strongest["max_frp"],
+                "detections": strongest["pixel_count"],
+                "last_seen": strongest["last_seen"].isoformat(),
+                "lon": strongest["lon"],
+                "lat": strongest["lat"],
+            }
+            if strongest else None
+        ),
+        "daily": [
+            {"date": r["day"].isoformat(), "detections": int(r["detections"]),
+             "new_fires": int(r["new_fires"])}
+            for r in daily
+        ],
+    }
+
+
 # ── Alerts feed (Phase 5) ─────────────────────────────────────────────────────
 
 @app.get("/alerts")
@@ -218,9 +548,11 @@ def get_alerts(
 ):
     """Return recent alerts joined with the event hazard type."""
     sql = text("""
-        SELECT a.id, a.event_id, a.incident_id, a.sent_at, a.channel, a.message, e.hazard
+        SELECT a.id, a.event_id, a.incident_id, a.hazard_event_id, a.sent_at, a.channel,
+               a.message, COALESCE(e.hazard, h.hazard) AS hazard
         FROM alerts a
         LEFT JOIN events e ON e.id = a.event_id
+        LEFT JOIN hazard_events h ON h.id = a.hazard_event_id
         ORDER BY a.sent_at DESC
         LIMIT :limit
     """)
@@ -231,6 +563,7 @@ def get_alerts(
                 "id": r["id"],
                 "event_id": r["event_id"],
                 "incident_id": r["incident_id"],
+                "hazard_event_id": r["hazard_event_id"],
                 "sent_at": r["sent_at"].isoformat() if r["sent_at"] else None,
                 "channel": r["channel"],
                 "message": r["message"],

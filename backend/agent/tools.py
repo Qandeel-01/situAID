@@ -70,6 +70,87 @@ TOOL_SCHEMAS = [
         },
     },
     {
+        "name": "search_hazards",
+        "description": (
+            "Search current disasters of every type: earthquakes (USGS), tropical cyclones, "
+            "floods, volcanoes, droughts and wildfires (GDACS global disaster alerts), plus "
+            "satellite-detected fires. Each result has a GDACS alert level (green/orange/red, "
+            "which accounts for population exposure), severity, country and dates. Use this "
+            "for any disaster question that is not specifically about satellite fire pixels. "
+            "Omit bbox for a worldwide search."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "hazards": {
+                    "type": "array",
+                    "items": {"type": "string",
+                              "enum": ["earthquake", "cyclone", "flood", "volcano", "drought", "wildfire"]},
+                    "description": "Disaster types to include; omit for all types",
+                },
+                "bbox": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "Optional [west, south, east, north] in WGS84, e.g. from geocode",
+                },
+                "days": {"type": "integer", "description": "Active within the last N days (default 7)"},
+                "min_alert": {"type": "string", "enum": ["green", "orange", "red"],
+                              "description": "Only events at or above this GDACS alert level"},
+            },
+        },
+    },
+    {
+        "name": "history_search",
+        "description": (
+            "Search the worldwide disaster archive (USGS earthquakes M5+ and GDACS cyclones, "
+            "floods, volcanoes, droughts, and Orange/Red wildfires, typically from 2015 on). Returns counts "
+            "per year or month and type, and the most severe events. Use for questions about the "
+            "past, trends, records and comparisons, e.g. 'earthquakes over M6 in Turkey since "
+            "2010' or 'worst cyclones in Bangladesh in the last 10 years'."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "hazards": {
+                    "type": "array",
+                    "items": {"type": "string",
+                              "enum": ["earthquake", "cyclone", "flood", "volcano", "drought", "wildfire"]},
+                    "description": "Types to include; omit for all",
+                },
+                "start_date": {"type": "string", "description": "YYYY-MM-DD (inclusive)"},
+                "end_date": {"type": "string", "description": "YYYY-MM-DD (exclusive); omit for today"},
+                "country": {"type": "string", "description": "Country name, e.g. 'Pakistan'"},
+                "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4,
+                         "description": "Optional [west, south, east, north] instead of a country"},
+                "min_alert": {"type": "string", "enum": ["green", "orange", "red"]},
+                "min_magnitude": {"type": "number",
+                                  "description": "For earthquakes: only events at least this strong"},
+                "group_by": {"type": "string", "enum": ["year", "month"],
+                             "description": "Period for the counts (default year)"},
+            },
+        },
+    },
+    {
+        "name": "compare_to_normal",
+        "description": (
+            "Is current disaster activity unusual? Compares the number of events in the last N "
+            "days with the same calendar window in each earlier year of the archive, per type, "
+            "and flags 'high' or 'low' activity. Optionally for one country or area."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "days": {"type": "integer", "description": "Window length in days (default 30)"},
+                "hazards": {"type": "array", "items": {"type": "string",
+                            "enum": ["earthquake", "cyclone", "flood", "volcano", "drought", "wildfire"]}},
+                "country": {"type": "string"},
+                "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+            },
+        },
+    },
+    {
         "name": "population_exposure",
         "description": (
             "Estimate the number of people within a circular radius of a point "
@@ -272,6 +353,96 @@ def search_events(hazard: str, bbox: list, hours: int) -> dict:
         if len(features) == 500:
             result["note"] = "Result capped at 500 detections; counts are lower bounds."
     return result
+
+
+def search_hazards(hazards: list | None = None, bbox: list | None = None,
+                   days: int = 7, min_alert: str | None = None) -> dict:
+    """Multi-hazard search (USGS, GDACS, FIRMS). Returns a compact list plus GeoJSON."""
+    from hazards import query_hazards
+    with SessionLocal() as db:
+        rows = query_hazards(db, hazards, int(days or 7), min_alert, bbox, footprints=True, limit=200)
+
+    def compact(r):
+        return {
+            "type": r["hazard"],
+            "title": r["title"],
+            "alert_level": r["alert_level"],
+            "severity": r["severity_text"],
+            "country": r["country"],
+            "started": r["started_at"].isoformat() if r["started_at"] else None,
+            "lat": round(r["lat"], 3),
+            "lon": round(r["lon"], 3),
+            "source": r["source"],
+            **({"tsunami": True} if (r["props"] or {}).get("tsunami") else {}),
+        }
+
+    counts: dict = {}
+    for r in rows:
+        counts[r["hazard"]] = counts.get(r["hazard"], 0) + 1
+    features = []
+    for r in rows:
+        props = {"hazard": r["hazard"], "title": r["title"], "alert_level": r["alert_level"],
+                 "severity_text": r["severity_text"], "source": r["source"]}
+        features.append({"type": "Feature",
+                         "geometry": {"type": "Point", "coordinates": [r["lon"], r["lat"]]},
+                         "properties": props})
+        if r.get("footprint") and r["source"] != "firms":
+            features.append({"type": "Feature", "geometry": r["footprint"],
+                             "properties": {**props, "footprint": True}})
+    return {
+        "total": len(rows),
+        "counts_by_type": counts,
+        # Most severe first; cap what the model reads to keep prompts small
+        "events": [compact(r) for r in rows[:15]],
+        "_geojson": {"type": "FeatureCollection", "features": features},
+    }
+
+
+def history_search(hazards: list | None = None, start_date: str | None = None,
+                   end_date: str | None = None, country: str | None = None,
+                   bbox: list | None = None, min_alert: str | None = None,
+                   min_magnitude: float | None = None, group_by: str = "year") -> dict:
+    """Archive search: counts per period/type plus the most severe events."""
+    import history
+    f = {"hazards": hazards, "start": start_date, "end": end_date, "country": country,
+         "bbox": bbox, "min_alert": min_alert, "min_magnitude": min_magnitude}
+    with SessionLocal() as db:
+        rows = history.summary(db, group_by or "year", **f)
+        top = history.events(db, "severity", 12, **f)
+        cov = history.coverage(db)
+
+    totals: dict = {}
+    for r in rows:
+        t = totals.setdefault(r["hazard"], {"count": 0, "orange": 0, "red": 0})
+        for k in ("count", "orange", "red"):
+            t[k] += r[k]
+
+    by_period: dict = {}
+    for r in rows:
+        by_period.setdefault(r["period"][:7 if group_by == "month" else 4], {})[r["hazard"]] = r["count"]
+
+    def compact(e):
+        return {"type": e["hazard"], "title": e["title"], "alert_level": e["alert_level"],
+                "severity": e["severity_text"], "country": e["country"],
+                "date": e["started_at"].date().isoformat()}
+
+    periods = sorted(by_period)
+    return {
+        "archive_starts": cov["first_event"][:10] if cov["first_event"] else None,
+        "earthquakes_counted_from_magnitude": max(cov["earthquake_min_magnitude"], min_magnitude or 0),
+        "totals_by_type": totals,
+        # Keep the prompt small: at most 40 periods (the most recent)
+        "counts_by_period": {p: by_period[p] for p in periods[-40:]},
+        "most_severe": [compact(e) for e in top[:12]],
+    }
+
+
+def compare_to_normal(days: int = 30, hazards: list | None = None,
+                      country: str | None = None, bbox: list | None = None) -> dict:
+    import history
+    with SessionLocal() as db:
+        res = history.anomalies(db, int(days or 30), hazards=hazards, country=country, bbox=bbox)
+    return {"window_days": int(days or 30), "by_type": res}
 
 
 def population_exposure(lon: float, lat: float, radius_km: float) -> dict:
