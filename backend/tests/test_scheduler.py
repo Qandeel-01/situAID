@@ -28,6 +28,12 @@ def slow_pipeline(monkeypatch):
     release.set()
 
 
+@pytest.fixture(autouse=True)
+def no_hazard_feeds(monkeypatch):
+    # Starting the app would otherwise schedule real USGS/GDACS requests
+    monkeypatch.setenv("HAZARD_FEEDS", "false")
+
+
 @pytest.fixture
 def fresh_scheduler(monkeypatch):
     from apscheduler.schedulers.background import BackgroundScheduler

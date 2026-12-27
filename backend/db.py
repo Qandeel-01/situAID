@@ -1,6 +1,6 @@
 import os
 from sqlalchemy import (
-    Column, DateTime, Float, Integer, Text, UniqueConstraint,
+    Boolean, Column, DateTime, Float, Integer, Text, UniqueConstraint,
     create_engine, text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -57,15 +57,51 @@ class FireIncident(Base):
     updated_at = Column(DateTime(timezone=True), server_default=text("NOW()"))
 
 
+class HazardEvent(Base):
+    """
+    One disaster from an external feed (USGS earthquakes, GDACS multi-hazard alerts).
+    Upserted every feed cycle on (source, source_id); FIRMS fires live in
+    events/fire_incidents instead.
+    """
+    __tablename__ = "hazard_events"
+
+    id = Column(Integer, primary_key=True)
+    source = Column(Text, nullable=False)          # usgs | gdacs
+    source_id = Column(Text, nullable=False)
+    hazard = Column(Text, nullable=False)          # earthquake | cyclone | flood | volcano | drought | wildfire
+    title = Column(Text, nullable=False)
+    alert_level = Column(Text)                     # green | orange | red (GDACS); NULL if none
+    severity = Column(Float)
+    severity_unit = Column(Text)
+    severity_text = Column(Text)
+    country = Column(Text)
+    started_at = Column(DateTime(timezone=True), nullable=False)
+    ended_at = Column(DateTime(timezone=True))
+    source_updated_at = Column(DateTime(timezone=True))
+    is_current = Column(Boolean, nullable=False, default=True)
+    centroid = Column(Geometry("POINT", srid=4326), nullable=False)
+    footprint = Column(Geometry("GEOMETRY", srid=4326))
+    url = Column(Text)
+    props = Column(JSONB, default={})
+    first_ingested_at = Column(DateTime(timezone=True), nullable=False, server_default=text("NOW()"))
+    last_ingested_at = Column(DateTime(timezone=True), nullable=False, server_default=text("NOW()"))
+    alerted_at = Column(DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint("source", "source_id", name="uq_hazard_source_id"),
+    )
+
+
 class Alert(Base):
     __tablename__ = "alerts"
 
     id = Column(Integer, primary_key=True)
-    event_id = Column(Integer, nullable=False)
+    event_id = Column(Integer)          # NULL for alerts about hazard_events
     sent_at = Column(DateTime(timezone=True), server_default=text("NOW()"))
     channel = Column(Text, nullable=False)
     message = Column(Text, nullable=False)
     incident_id = Column(Integer)
+    hazard_event_id = Column(Integer)   # set for alerts about hazard_events
 
     __table_args__ = (
         UniqueConstraint("event_id", "channel", name="uq_alert_event_channel"),
@@ -79,7 +115,7 @@ def init_db() -> None:
         conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         conn.commit()
 
-    # ORM-managed tables (events, alerts, fire_incidents)
+    # ORM-managed tables (events, alerts, fire_incidents, hazard_events)
     Base.metadata.create_all(bind=engine)
 
     with engine.connect() as conn:
@@ -120,6 +156,54 @@ def init_db() -> None:
         ))
         conn.execute(text(
             "CREATE INDEX IF NOT EXISTS ix_events_ingested_at ON events (ingested_at)"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_hazard_events_started ON hazard_events (hazard, started_at)"
+        ))
+        # Resumable history backfill: one row per fetched window
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS backfill_progress (
+                source       TEXT NOT NULL,
+                kind         TEXT NOT NULL,
+                window_start DATE NOT NULL,
+                window_end   DATE NOT NULL,
+                events       INT  NOT NULL DEFAULT 0,
+                done_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (source, kind, window_start)
+            )
+        """))
+        # Country boundaries (countries.py) and the countries each event touches
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS countries (
+                adm0_a3 TEXT PRIMARY KEY,
+                name    TEXT NOT NULL,
+                names   TEXT[] NOT NULL,
+                geom    GEOMETRY(MULTIPOLYGON, 4326) NOT NULL
+            )
+        """))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_countries_geom ON countries USING GIST (geom)"))
+        # Populated places for simulation exposure (sim/places.py)
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS places (
+                id      SERIAL PRIMARY KEY,
+                name    TEXT NOT NULL,
+                country TEXT,
+                pop     INT NOT NULL DEFAULT 0,
+                kind    TEXT,
+                geom    GEOMETRY(POINT, 4326) NOT NULL
+            )
+        """))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_places_geom ON places USING GIST (geom)"))
+        # Not in the ORM model on purpose: upserts never touch it; countries.tag_events fills it
+        conn.execute(text("ALTER TABLE hazard_events ADD COLUMN IF NOT EXISTS country_codes TEXT[]"))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_hazard_events_countries ON hazard_events USING GIN (country_codes)"
+        ))
+        conn.execute(text("ALTER TABLE alerts ADD COLUMN IF NOT EXISTS hazard_event_id INT"))
+        conn.execute(text("ALTER TABLE alerts ALTER COLUMN event_id DROP NOT NULL"))
+        conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_alert_hazard_channel "
+            "ON alerts (hazard_event_id, channel) WHERE hazard_event_id IS NOT NULL"
         ))
 
         # Documents table: uses VECTOR(384) so must be created with raw SQL

@@ -1,33 +1,46 @@
 """
-LLM tool-calling agent (Anthropic Claude).
+LLM tool-calling agent (Anthropic Claude or Google Gemini, see llm.py).
 
 run_agent(message, history) → {answer: str, map_layers: list}
 """
-import json
 import logging
-import os
+from datetime import datetime, timezone
 
-import anthropic
-
+import llm
 from agent.tools import (
     TOOL_SCHEMAS,
     detect_flood,
     geocode,
     population_exposure,
     search_context,
+    search_hazards,
+    history_search,
+    compare_to_normal,
     search_events,
 )
 
 log = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """\
-You are GeoSentinel, a geospatial monitoring assistant with access to:
+You are situAID, a multi-hazard situational awareness assistant for humanitarian \
+coordinators, with access to:
+- Current disasters of all types: earthquakes (USGS), tropical cyclones, floods, volcanoes, \
+droughts and wildfires (GDACS, with Green/Orange/Red alert levels that reflect population exposure)
 - Live satellite fire detection data (FIRMS VIIRS/MODIS)
 - On-demand Sentinel-1 SAR flood mapping (Google Earth Engine)
 - WorldPop population exposure estimates
 
 Use tools to answer questions about hazards, locations, and population risk. Guidelines:
 - Always geocode a named place before searching or detecting in it.
+- For questions about disasters in general, or earthquakes, cyclones, floods, volcanoes or \
+droughts: use search_hazards (omit bbox for worldwide questions such as "what's happening now"). \
+Lead with Orange/Red alerts, give magnitude/wind/area, country and date, and mention tsunami flags.
+- For detailed satellite fire questions near a place, use search_events with hazard 'fire'.
+- For the past, trends, records or comparisons ("since 2010", "last 10 years", "worst ever"): \
+use history_search (pass country names directly; geocode only for areas smaller than a country). \
+State the period covered and that earthquakes are counted from M5.
+- For "is this normal / unusual / worse than usual": use compare_to_normal and give the current \
+count, the multi-year average and the verdict.
 - For fires: report the number of distinct fires (fire_count) — not raw satellite detections — \
 plus the strongest fire (max FRP in MW, number of detections) and its cardinal direction from the location.
 - For floods: call detect_flood with the geocoded bbox and the best date from the user's phrasing \
@@ -37,17 +50,7 @@ plus the strongest fire (max FRP in MW, number of detections) and its cardinal d
 - For historical questions or past events: call search_context first to retrieve stored context.
 - Be concise: 2–4 sentences. No preamble."""
 
-MODEL = "claude-sonnet-4-6"
 MAX_TOOL_ITERATIONS = 10  # flood may need geocode + detect + optional search = 3 tools
-
-
-def _block_to_dict(block) -> dict:
-    """Convert Anthropic SDK content block objects → plain dicts for the messages list."""
-    if block.type == "text":
-        return {"type": "text", "text": block.text}
-    if block.type == "tool_use":
-        return {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
-    return {"type": block.type}
 
 
 def _execute_tool(name: str, args: dict, map_layers: list):
@@ -71,6 +74,24 @@ def _execute_tool(name: str, args: dict, map_layers: list):
                 "style": {"type": "fire"},
             })
         return result
+
+    if name == "search_hazards":
+        result = search_hazards(**args)
+        geojson = result.pop("_geojson", None)
+        if geojson and geojson.get("features"):
+            kinds = ", ".join(f"{n} {k}" for k, n in result["counts_by_type"].items())
+            map_layers.append({
+                "name": f"Disasters · {kinds}",
+                "geojson": geojson,
+                "style": {"type": "hazard"},
+            })
+        return result
+
+    if name == "history_search":
+        return history_search(**args)
+
+    if name == "compare_to_normal":
+        return compare_to_normal(**args)
 
     if name == "population_exposure":
         result = population_exposure(**args)
@@ -127,76 +148,40 @@ def _execute_tool(name: str, args: dict, map_layers: list):
 def run_agent(message: str, history: list[dict] | None = None) -> dict:
     """
     Run the tool-calling loop until the model produces a final text answer.
+    Works with any provider in llm.py (Anthropic or Gemini).
     Returns {"answer": str, "map_layers": list}.
-    All tool errors are caught and fed back as tool_result errors — never a 500.
+    All tool errors are fed back to the model as errors — never a 500.
     """
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if not api_key:
-        return {
-            "answer": "ANTHROPIC_API_KEY is not configured. Add it to your .env file.",
-            "map_layers": [],
-        }
-
-    client = anthropic.Anthropic(api_key=api_key)
     map_layers: list = []
-
-    messages: list[dict] = []
-    for h in (history or []):
-        role = h.get("role")
-        if role in ("user", "assistant"):
-            messages.append({"role": role, "content": str(h.get("content", ""))})
-    messages.append({"role": "user", "content": message})
+    try:
+        # The model doesn't know today's date; without it "since 2015" or "last year" drift
+        today = datetime.now(timezone.utc).strftime("%A %d %B %Y")
+        prompt = f"{SYSTEM_PROMPT}\nToday is {today} (UTC). Unless the user gives an end date, \
+ranges run up to today: leave end_date out.\n"
+        session = llm.get_provider().session(prompt, TOOL_SCHEMAS, history or [])
+    except llm.LLMError as exc:
+        return {"answer": str(exc), "map_layers": []}
+    session.add_user(message)
 
     for _ in range(MAX_TOOL_ITERATIONS):
         try:
-            response = client.messages.create(
-                model=MODEL,
-                max_tokens=1024,
-                system=SYSTEM_PROMPT,
-                tools=TOOL_SCHEMAS,
-                messages=messages,
-            )
-        except anthropic.APIError as exc:
-            log.error("Anthropic API error: %s", exc)
-            return {"answer": f"LLM API error: {exc}", "map_layers": map_layers}
+            turn = session.step()
+        except llm.LLMError as exc:
+            return {"answer": str(exc), "map_layers": map_layers}
 
-        if response.stop_reason == "end_turn":
-            answer = next(
-                (b.text for b in response.content if b.type == "text"),
-                "No answer generated.",
-            )
-            return {"answer": answer, "map_layers": map_layers}
+        if not turn.tool_calls:
+            return {"answer": turn.text.strip() or "No answer generated.", "map_layers": map_layers}
 
-        if response.stop_reason != "tool_use":
-            break
-
-        tool_uses = [b for b in response.content if b.type == "tool_use"]
-
-        messages.append({
-            "role": "assistant",
-            "content": [_block_to_dict(b) for b in response.content],
-        })
-
-        tool_results = []
-        for tu in tool_uses:
+        results = []
+        for call in turn.tool_calls:
             try:
-                result = _execute_tool(tu.name, tu.input, map_layers)
-                log.info("tool %s → %s", tu.name, str(result)[:200])
-                tool_results.append({
-                    "type": "tool_result",
-                    "tool_use_id": tu.id,
-                    "content": json.dumps(result, default=str),
-                })
+                result = _execute_tool(call.name, call.input, map_layers)
+                log.info("tool %s → %s", call.name, str(result)[:200])
+                results.append((call, result, False))
             except Exception as exc:
-                log.warning("tool %s failed: %s", tu.name, exc)
-                tool_results.append({
-                    "type": "tool_result",
-                    "tool_use_id": tu.id,
-                    "is_error": True,
-                    "content": f"Tool error: {exc}",
-                })
-
-        messages.append({"role": "user", "content": tool_results})
+                log.warning("tool %s failed: %s", call.name, exc)
+                results.append((call, f"Tool error: {exc}", True))
+        session.add_tool_results(results)
 
     return {
         "answer": "Analysis could not be completed within the allowed steps. Please try a more specific question.",

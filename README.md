@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Qandeel-01/situAID/actions/workflows/ci.yml/badge.svg)](https://github.com/Qandeel-01/situAID/actions/workflows/ci.yml)
 
-Real-time geospatial hazard monitoring you can **chat with**.
+Real-time multi-hazard monitoring you can **chat with**: earthquakes, tropical cyclones, floods, volcanoes, droughts and wildfires on one map, one dashboard and one chat.
 
 NASA FIRMS satellite fire detections flow into PostGIS every 30 minutes. An LLM agent answers natural-language questions, maps on-demand Sentinel-1 SAR flood extents via Google Earth Engine, estimates population exposure, and sends proactive Telegram alerts when new high-severity events are detected. A vector RAG store (pgvector) gives the agent memory of past events.
 
@@ -10,12 +10,15 @@ NASA FIRMS satellite fire detections flow into PostGIS every 30 minutes. An LLM 
 
 ## Features
 
+- **All major disaster types** — earthquakes (USGS) plus cyclones, floods, volcanoes, droughts and wildfires from [GDACS](https://www.gdacs.org/) (the UN/EC Global Disaster Alert and Coordination System), refreshed every 15 minutes with Green/Orange/Red alert levels and footprint polygons (cyclone wind zones, flood and drought areas)
+- **Simulation studio** — play out an earthquake (shaking intensity and P/S waves), a wildfire (spread with wind and slope) or a flood (rising water or storm surge) on real terrain anywhere on Earth, with the towns each one reaches; shown as 3D dot terrain or an exploded layer stack
+- **3D globe and guided tour** — MapLibre globe with relief and satellite modes, a time slider back to 2015, and a short first-visit tour (reopen it with the **?** button)
 - **Live fire map** — VIIRS/MODIS detections coloured by fire radiative power, auto-refreshed every 5 minutes
 - **LLM agent** — ask questions in plain English; the agent geocodes, queries the database, and renders results on the map
 - **Flood detection** — on-demand Sentinel-1 SAR change detection via Google Earth Engine; flood polygons stored in PostGIS and rendered as a toggleable map layer
 - **Population exposure** — WorldPop 1 km raster sampled inside a configurable circular buffer
 - **Fire clustering** — FIRMS pixels are grouped into fire incidents (PostGIS `ST_ClusterDBSCAN`) with ids that stay stable across ingest cycles, so the agent and alerts reason about fires, not satellite pixels
-- **Proactive alerts** — one Claude Haiku briefing per qualifying fire incident or flood, sent to a Telegram channel; never repeated for the same fire, retried if Telegram fails
+- **Proactive alerts** — one AI-written briefing (Claude or Gemini) per qualifying fire incident or flood, sent to a Telegram channel; never repeated for the same fire, retried if Telegram fails
 - **RAG memory** — `all-MiniLM-L6-v2` embeddings stored in pgvector; the agent retrieves historical context with cosine similarity search
 - **Document ingestion** — `POST /docs` stores any free-text field report in the vector store
 
@@ -27,7 +30,7 @@ NASA FIRMS satellite fire detections flow into PostGIS every 30 minutes. An LLM 
 |---|---|
 | Docker Desktop (with Compose) | Engine must be running |
 | [NASA FIRMS MAP key](https://firms.modaps.eosdis.nasa.gov/usfs/api/area/) | Free, instant |
-| [Anthropic API key](https://console.anthropic.com/) | Powers the agent + alert briefings |
+| An AI key: [Anthropic](https://console.anthropic.com/) (paid) **or** [Gemini](https://aistudio.google.com/apikey) (free tier) | Powers the agent + alert briefings — see [AI provider](#ai-provider) |
 | Google Earth Engine service account | Optional — only needed for flood detection |
 | Telegram bot token + chat ID | Optional — only needed for alerts |
 
@@ -44,6 +47,21 @@ docker compose up --build
 The API is up within seconds: the first FIRMS ingest runs in the background (check progress at `GET /health` → `ingest.running`), then repeats every 30 minutes. The fire map fills in once it finishes.
 
 The backend runs on port `8000`, the React UI on port `5173` (or whichever host ports you configure in `docker-compose.yml`).
+
+---
+
+## AI provider
+
+The chat agent and alert briefings run on either provider; set one key in `.env`:
+
+| | Anthropic Claude | Google Gemini |
+|---|---|---|
+| Key | `ANTHROPIC_API_KEY` | `GEMINI_API_KEY` |
+| Cost | Paid per use (about 1–2¢ per question) | Free tier, no card |
+| Quality | Best tool use and answers | Good; free-tier daily limits are low |
+| Model | `claude-sonnet-4-6` (agent), Haiku (briefings) | `GEMINI_MODEL`, default `gemini-flash-lite-latest`; falls back to `gemini-flash-latest` when overloaded |
+
+If both keys are set, Claude is used; set `LLM_PROVIDER=gemini` to force Gemini. On the free tier, consider `ALERT_LLM_BRIEFINGS=false` so alert summaries don't use the daily quota the chat needs. `GET /health` reports the active provider under `llm`, and the dashboard shows it under *Pipeline status*.
 
 ---
 
@@ -66,12 +84,20 @@ The agent geocodes locations, queries the live events database, optionally runs 
 |---|---|
 | `GET /health` | Liveness check — `{"status":"ok","gee":bool,"ingest":{running, last_started, last_finished, last_inserted, last_error, next_run}}` |
 | `GET /events` | GeoJSON of stored events — `?hazard=fire&hours=48&bbox=w,s,e,n` |
+| `GET /history/summary` | Counts per year/month and type, with Orange/Red counts — `?group=year&hazard=flood&start=2015-01-01&country=Pakistan&min_alert=orange` |
+| `GET /history/events` | GeoJSON of past disasters, most severe first — same filters plus `order=date&limit=500` |
+| `GET /history/anomalies` | "Is this normal?": last N days vs the same window in earlier years — `?days=30&country=India` |
+| `GET /hazards` | GeoJSON of current disasters (USGS, GDACS, FIRMS) — `?hazard=earthquake,cyclone&days=7&min_alert=orange&bbox=w,s,e,n&footprints=true` |
 | `GET /incidents` | GeoJSON of fire incidents (one polygon per fire) — `?hours=48&bbox=w,s,e,n&min_frp=0` |
 | `POST /ingest` | Run the full pipeline now (FIRMS fetch → clustering → embed → alerts); `409` if a run is already in progress |
 | `POST /chat` | LLM agent — `{"message": "...", "history": [...]}` |
 | `POST /detect/flood` | Direct flood detection — `{"bbox":[w,s,e,n], "event_date":"YYYY-MM-DD"}` |
 | `POST /docs` | Store a free-text document in the RAG vector store |
 | `GET /alerts` | Recent alert feed — `?limit=50` |
+| `GET /simulate/earthquake` | Shaking intensity grid, wave arrival per town — `?lat=&lon=&magnitude=7.8&depth_km=10` |
+| `GET /simulate/wildfire` | Fire arrival time grid — `?lat=&lon=&hours=24&fuel=grass\|forest`; optional `wind_kmh, wind_from_deg, temp_c, rh` (otherwise the Open-Meteo forecast) |
+| `GET /simulate/flood` | Water rise needed to flood each cell — `?lat=&lon=&max_rise_m=6&half_km=25` (a point in the sea means storm surge) |
+| `GET /simulate/scenarios` | Ready-made scenarios: current events plus historical and what-if presets |
 
 ---
 
@@ -90,6 +116,47 @@ Alerts are dispatched after each ingest cycle:
 "New" is judged by ingest time, not satellite pass time, because FIRMS near-real-time data arrives roughly 3 hours after the pass. If Telegram is configured but a send fails, the alert is retried next cycle; if Telegram is not configured, alerts still appear in the UI feed.
 
 ---
+
+## Multi-hazard feeds
+
+Every 15 minutes the backend fetches the USGS earthquake feed (M4.5+, past week) and GDACS events of every type, and upserts them into `hazard_events` (one row per disaster, updated in place as GDACS publishes new episodes). No keys are needed.
+
+- **Alert levels:** GDACS Green/Orange/Red already accounts for population exposure. USGS PAGER levels are mapped onto the same scale (yellow → orange, orange/red → red).
+- **Earthquakes in both feeds** are matched by place and time; the USGS record is kept and the GDACS alert level is attached to it.
+- **Footprints:** cyclone wind-speed zones and flood, drought and volcano areas are fetched for new or changed events.
+- **Alerts:** a GDACS Orange/Red event updated in the last 24 h, or an earthquake of at least `ALERT_EQ_MAG_MIN` (default 6.0), triggers one alert; tsunami flags are called out.
+- **Map:** the icon shows the disaster type and the ring colour the alert level. GDACS wildfires are hidden by default because the FIRMS layer shows fires in more detail.
+
+---
+
+## Disaster history (worldwide)
+
+On first start the backend loads the USGS and GDACS archives worldwide into `hazard_events`, in the background (the app works meanwhile; progress is in `/health` → `history` and on the History page):
+
+- **USGS:** every earthquake of M5+ since `HISTORY_START_YEAR` (default 2015), one FDSN request per year: about 2,000 a year.
+- **GDACS:** cyclones, floods, volcanoes and droughts month by month. GDACS returns at most 100 events per request, so a full month is split until it isn't. Earthquakes and wildfires are Orange/Red only: Green earthquakes are already in the USGS archive, and Green wildfires (hundreds a month) are better covered by the satellite fire layer.
+- **Resumable:** each finished window is recorded in `backfill_progress`, so a restart continues where it stopped. A daily run refreshes the current year (USGS) and month (GDACS). The first load takes about 15–25 minutes; set `HISTORY_BACKFILL=false` to skip it.
+- **Counting rule:** history counts earthquakes from M5 (`HISTORY_USGS_MIN_MAG`) so recent weeks, which also hold M4.5+ from the live feed, compare fairly with past years.
+
+Where it shows up:
+
+- **History page** (`#history`): range presets, a country filter and alert-level filter; "Is this normal?" cards comparing the last 30 days with the same 30 days of every earlier year; one chart per disaster type (click a bar to see those events on the map); the most severe events.
+- **Map time slider:** browse the archive month by month; "Live" returns to the current feeds.
+- **Chat:** `history_search` ("earthquakes over M6 in Turkey since 2015", "worst cyclones in Bangladesh") and `compare_to_normal` ("are there more floods than usual?").
+
+---
+
+## Simulations
+
+All inputs are free and need no key: elevation from the AWS Terrain Tiles (cached in `TERRAIN_CACHE_DIR`, default the system temp folder), weather from Open-Meteo, towns from Natural Earth (loaded once into the `places` table; set `PLACES_URL=` empty to skip).
+
+| Hazard | Model |
+|---|---|
+| Earthquake | Allen, Wald & Worden (2012) intensity prediction; P waves 6.0 km/s, S waves 3.5 km/s |
+| Wildfire | Cheney et al. (1998) grassland or McArthur Mk5 forest spread rate, Alexander (1985) ellipse, slope factor; time-dependent shortest-path spread. The domain follows the wind |
+| Flood | Priority-flood "connected bathtub": the rise at which water from the chosen point reaches each cell |
+
+These are screening models: one fuel everywhere, no defences or drainage, no building damage. Each result lists its assumptions under "Model and limits".
 
 ## Fire clustering
 
@@ -174,7 +241,7 @@ NASA FIRMS ──► ingest.py ──► PostGIS ──► GET /events ──►
 
 POST /chat
     │
-LLM agent (Claude Sonnet)
+LLM agent (Claude or Gemini, llm.py)
     │
     ├── geocode            Nominatim
     ├── search_events      PostGIS ST_Intersects
@@ -203,10 +270,13 @@ situAID/
 │   ├── ingest.py          # FIRMS CSV fetcher + upsert
 │   ├── scheduler.py       # APScheduler: ingest → cluster → embed → dispatch
 │   ├── clustering.py      # Group FIRMS pixels into stable fire incidents
+│   ├── hazard_feeds.py    # USGS + GDACS ingest (earthquakes, cyclones, floods, volcanoes, droughts, wildfires)
+│   ├── hazards.py         # Shared multi-hazard query (API, stats, agent)
 │   ├── rag.py             # sentence-transformers + pgvector store/search
+│   ├── llm.py             # AI provider layer: Anthropic Claude or Google Gemini
 │   ├── agent/
 │   │   ├── tools.py       # geocode, search_events, population_exposure, detect_flood, search_context
-│   │   └── agent.py       # Anthropic tool-calling loop
+│   │   └── agent.py       # Tool-calling loop (provider-agnostic)
 │   └── alerts/
 │       ├── telegram.py    # Telegram Bot API sender
 │       └── dispatcher.py  # Qualify events → briefing → send → record

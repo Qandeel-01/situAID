@@ -12,9 +12,9 @@ most events.
 """
 import logging
 import os
+import threading
 import time
 
-import anthropic
 import httpx
 from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -26,6 +26,8 @@ log = logging.getLogger(__name__)
 # Nominatim usage policy: at most 1 request per second
 _NOMINATIM_MIN_INTERVAL_S = 1.1
 _last_nominatim_call = 0.0
+# The FIRMS pipeline and the hazard-feed job both dispatch; never run two at once
+_dispatch_lock = threading.Lock()
 
 
 def _reverse_geocode(lon: float, lat: float) -> str:
@@ -76,8 +78,8 @@ def _severity(event: dict) -> str:
 
 def _generate_briefing(event: dict, place: str) -> str:
     """
-    Ask Claude Haiku for a 2-sentence emergency alert briefing.
-    Falls back to a plain-text summary if the API key is absent.
+    Ask the configured LLM (see llm.py) for a 2-sentence emergency alert briefing.
+    Falls back to a plain-text summary if no provider is configured or it fails.
     """
     hazard = event["hazard"]
     coord = _fmt_coord(float(event["lat"]), float(event["lon"]))
@@ -85,8 +87,9 @@ def _generate_briefing(event: dict, place: str) -> str:
     severity = _severity(event)
     fallback = f"{hazard.capitalize()} detected near {place} ({coord}) on {date}. Severity: {severity}."
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if not api_key:
+    # On a free tier (e.g. Gemini) each briefing uses one request from the daily
+    # quota the chat also needs; ALERT_LLM_BRIEFINGS=false sends plain summaries.
+    if os.environ.get("ALERT_LLM_BRIEFINGS", "true").lower() in ("0", "false", "no"):
         return fallback
 
     prompt = (
@@ -95,16 +98,13 @@ def _generate_briefing(event: dict, place: str) -> str:
         f"at {date}, severity {severity}. "
         f"Be factual, specific, and action-oriented. No preamble or sign-off."
     )
+    import llm
+    if llm.provider_name() is None:
+        return fallback
     try:
-        client = anthropic.Anthropic(api_key=api_key)
-        response = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=150,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        return response.content[0].text.strip()
+        return llm.get_provider().complete(prompt, max_tokens=150) or fallback
     except Exception as exc:
-        log.warning("Haiku briefing failed: %s", exc)
+        log.warning("LLM briefing failed: %s", exc)
         return fallback
 
 
@@ -160,6 +160,74 @@ def _qualifying_floods(db, flood_min: float, max_age_h: int, limit: int) -> list
     ).mappings().all()]
 
 
+def _qualifying_hazards(db, eq_mag_min: float, limit: int) -> list[dict]:
+    """
+    USGS/GDACS events worth an alert, never alerted:
+    GDACS Orange/Red updated in the last 24 h (so an upgrade from Green alerts too),
+    or an earthquake of at least eq_mag_min in the last 24 h.
+    """
+    sql = text("""
+        SELECT id AS hazard_event_id, hazard, title, alert_level, severity, severity_unit,
+               severity_text, country, started_at, url, props,
+               ST_X(centroid) AS lon, ST_Y(centroid) AS lat
+        FROM hazard_events
+        WHERE alerted_at IS NULL
+          AND is_current
+          AND (
+              (alert_level IN ('orange', 'red')
+               AND COALESCE(source_updated_at, started_at) >= NOW() - INTERVAL '24 hours')
+              OR
+              (hazard = 'earthquake' AND severity >= :eq_mag_min
+               AND started_at >= NOW() - INTERVAL '24 hours')
+          )
+        ORDER BY CASE alert_level WHEN 'red' THEN 0 WHEN 'orange' THEN 1 ELSE 2 END,
+                 started_at DESC
+        LIMIT :limit
+    """)
+    return [dict(r) for r in db.execute(sql, {"eq_mag_min": eq_mag_min, "limit": limit}).mappings().all()]
+
+
+def _hazard_briefing(ev: dict) -> str:
+    """Briefing for a USGS/GDACS event: they carry place names, so no reverse geocoding."""
+    where = (ev.get("props") or {}).get("place") or ev.get("country") or _fmt_coord(ev["lat"], ev["lon"])
+    level = f"GDACS {ev['alert_level'].upper()} alert. " if ev.get("alert_level") in ("orange", "red") else ""
+    tsunami = " Tsunami flag set." if (ev.get("props") or {}).get("tsunami") else ""
+    when = ev["started_at"].strftime("%Y-%m-%d %H:%MZ")
+    fallback = f"{level}{ev['title']} ({where}), {ev.get('severity_text') or ''}, since {when}.{tsunami}".replace(" ,", ",")
+
+    if os.environ.get("ALERT_LLM_BRIEFINGS", "true").lower() in ("0", "false", "no"):
+        return fallback
+    import llm
+    if llm.provider_name() is None:
+        return fallback
+    prompt = (
+        "Write exactly 2 sentences: an emergency alert briefing for humanitarian field "
+        f"coordinators. Event: {ev['title']} near {where}, {ev.get('severity_text') or ''}, "
+        f"alert level {ev.get('alert_level') or 'none'}, started {when}.{tsunami} "
+        "Be factual, specific, and action-oriented. No preamble or sign-off."
+    )
+    try:
+        return llm.get_provider().complete(prompt, max_tokens=150) or fallback
+    except Exception as exc:
+        log.warning("LLM hazard briefing failed: %s", exc)
+        return fallback
+
+
+def _record_hazard(ev: dict, message: str) -> None:
+    with SessionLocal() as db:
+        db.execute(
+            text("""
+                INSERT INTO alerts (event_id, hazard_event_id, channel, message)
+                VALUES (NULL, :hid, 'telegram', :msg)
+                ON CONFLICT DO NOTHING
+            """),
+            {"hid": ev["hazard_event_id"], "msg": message},
+        )
+        db.execute(text("UPDATE hazard_events SET alerted_at = NOW() WHERE id = :id"),
+                   {"id": ev["hazard_event_id"]})
+        db.commit()
+
+
 def _record(event: dict, message: str) -> None:
     with SessionLocal() as db:
         db.execute(
@@ -182,18 +250,41 @@ def _record(event: dict, message: str) -> None:
 
 def dispatch() -> None:
     """
-    Find fire incidents and floods that exceed alert thresholds and have not been
-    alerted, generate a briefing for each, send to Telegram, and record the alert.
+    Find fire incidents, floods and USGS/GDACS hazards that exceed alert thresholds
+    and have not been alerted, generate a briefing for each, send to Telegram, and
+    record the alert. Serialized: concurrent callers wait their turn.
     """
+    with _dispatch_lock:
+        _dispatch()
+
+
+def _dispatch() -> None:
     frp_min   = float(os.environ.get("ALERT_FRP_MIN", "100"))
     flood_min = float(os.environ.get("ALERT_FLOOD_KM2_MIN", "5"))
     # Don't alert on fires that stopped burning long ago (e.g. on first startup backfill)
     max_age_h = int(os.environ.get("ALERT_MAX_AGE_HOURS", "24"))
     limit     = int(os.environ.get("ALERT_MAX_PER_CYCLE", "20"))
 
+    eq_mag_min = float(os.environ.get("ALERT_EQ_MAG_MIN", "6.0"))
+
     with SessionLocal() as db:
         rows = _qualifying_fires(db, frp_min, max_age_h, limit)
         rows += _qualifying_floods(db, flood_min, max_age_h, limit)
+        hazards = _qualifying_hazards(db, eq_mag_min, limit)
+
+    from alerts.telegram import send_message
+
+    for ev in hazards:
+        label = f"hazard event {ev['hazard_event_id']}"
+        try:
+            message = _hazard_briefing(ev)
+            if send_message(message) is False:
+                log.warning("Alert for %s not recorded; will retry next cycle", label)
+                continue
+            _record_hazard(ev, message)
+            log.info("Alert recorded for %s", label)
+        except Exception as exc:
+            log.warning("Alert failed for %s: %s", label, exc)
 
     if not rows:
         return

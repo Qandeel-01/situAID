@@ -42,7 +42,8 @@ def db(monkeypatch):
     init_db()
     init_db()  # must be idempotent
     with engine.begin() as c:
-        c.execute(text("TRUNCATE events, alerts, fire_incidents, documents RESTART IDENTITY CASCADE"))
+        c.execute(text("TRUNCATE events, alerts, fire_incidents, documents, hazard_events "
+                       "RESTART IDENTITY CASCADE"))
     monkeypatch.setattr(dispatcher, "_reverse_geocode", lambda lon, lat: "Testville")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     sent = []
@@ -187,3 +188,33 @@ def test_upgrade_from_old_schema_backfills_ingested_at(db):
         assert row is True
         c.execute(text("SELECT incident_id FROM events"))
         c.execute(text("SELECT incident_id FROM alerts"))
+
+
+def test_stats_endpoint(db):
+    s, _ = db
+    import main
+    lat, lon = 50.0, 10.0
+    for i in range(4):                                   # one fire, 4 pixels, 3 h ago
+        add_fire(s, *km_east(lat, lon, 0.5 * i), frp=40 + 30 * i, hours_ago=3)
+    add_fire(s, 10.0, 20.0, frp=15, hours_ago=3)         # a second, separate fire
+    add_fire(s, 30.0, 40.0, frp=500, hours_ago=24 * 10)  # outside the 7-day window
+    s.commit()
+    clustering.assign_incidents()
+
+    r = main.get_stats(days=7, db=s)
+    k = r["kpis"]
+    assert k["detections_24h"] == 5
+    assert k["active_fires_24h"] == 2 and k["new_fires_24h"] == 2
+    assert r["strongest_fire"]["max_frp"] == 130 and r["strongest_fire"]["detections"] == 4
+    assert len(r["daily"]) == 7
+    assert r["daily"][-1]["date"] == NOW.date().isoformat()   # NOW is UTC; the last day is today
+    assert sum(d["detections"] for d in r["daily"]) == 5   # the 10-day-old pixel is excluded
+    assert sum(d["new_fires"] for d in r["daily"]) == 2
+
+
+def test_stats_endpoint_empty_db(db):
+    s, _ = db
+    import main
+    r = main.get_stats(days=3, db=s)
+    assert r["strongest_fire"] is None
+    assert [d["detections"] for d in r["daily"]] == [0, 0, 0]

@@ -8,6 +8,7 @@ in progress. Runs never overlap: a single lock is shared by the scheduled job an
 the manual POST /ingest endpoint.
 """
 import logging
+import os
 import threading
 from datetime import datetime, timezone
 
@@ -16,6 +17,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 log = logging.getLogger(__name__)
 
 INTERVAL_MINUTES = 30
+HAZARD_INTERVAL_MINUTES = 15
 
 _scheduler = BackgroundScheduler()
 _run_lock = threading.Lock()
@@ -28,16 +30,60 @@ _status: dict = {
 }
 
 
+_hazard_lock = threading.Lock()
+_hazard_status: dict = {
+    "running": False,
+    "last_started": None,
+    "last_finished": None,
+    "last_counts": None,
+    "last_error": None,
+}
+
+
 class IngestBusy(RuntimeError):
     """Raised when an ingest is requested while another one is still running."""
 
 
-def status() -> dict:
-    """Snapshot of the ingest pipeline state, for GET /health."""
-    s = dict(_status)
-    job = _scheduler.get_job("ingest_pipeline") if _scheduler.running else None
+def _snapshot(state: dict, job_id: str) -> dict:
+    s = dict(state)
+    job = _scheduler.get_job(job_id) if _scheduler.running else None
     s["next_run"] = job.next_run_time if job else None
     return {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in s.items()}
+
+
+def status() -> dict:
+    """Snapshot of the FIRMS ingest pipeline state, for GET /health."""
+    return _snapshot(_status, "ingest_pipeline")
+
+
+def hazard_status() -> dict:
+    """Snapshot of the USGS/GDACS feed state, for GET /health."""
+    return _snapshot(_hazard_status, "hazard_feeds")
+
+
+def run_hazard_feeds() -> None:
+    """Fetch USGS + GDACS, then dispatch alerts. Skips if a run is in progress."""
+    if not _hazard_lock.acquire(blocking=False):
+        log.info("Skipping hazard feeds: a run is already in progress")
+        return
+    try:
+        _hazard_status.update(running=True, last_started=datetime.now(timezone.utc), last_error=None)
+        try:
+            from hazard_feeds import ingest_hazards
+            counts = ingest_hazards()
+            counts.pop("new_ids", None)
+            _hazard_status["last_counts"] = counts
+        except Exception as exc:
+            _hazard_status["last_error"] = str(exc)
+            log.exception("Hazard feed run failed")
+        try:
+            from alerts.dispatcher import dispatch
+            dispatch()
+        except Exception:
+            log.exception("Alert dispatch after hazard feeds failed")
+    finally:
+        _hazard_status.update(running=False, last_finished=datetime.now(timezone.utc))
+        _hazard_lock.release()
 
 
 def _pipeline_steps() -> int:
@@ -108,6 +154,15 @@ def ingest_pipeline() -> None:
         log.info("Skipping scheduled ingest: a run is already in progress")
 
 
+def run_history_backfill() -> None:
+    """Load (or resume) the USGS/GDACS archive; later runs refresh the current month."""
+    try:
+        from history import backfill
+        backfill()
+    except Exception:
+        log.exception("History backfill run failed")
+
+
 def start() -> None:
     """Start the scheduler; the first run begins immediately in the background."""
     _scheduler.add_job(
@@ -120,6 +175,30 @@ def start() -> None:
         coalesce=True,
         replace_existing=True,
     )
+    if os.environ.get("HAZARD_FEEDS", "true").lower() not in ("0", "false", "no"):
+        _scheduler.add_job(
+            run_hazard_feeds,
+            "interval",
+            minutes=HAZARD_INTERVAL_MINUTES,
+            id="hazard_feeds",
+            next_run_time=datetime.now(timezone.utc),
+            max_instances=1,
+            coalesce=True,
+            replace_existing=True,
+        )
+    if os.environ.get("HISTORY_BACKFILL", "true").lower() not in ("0", "false", "no"):
+        from datetime import timedelta
+        _scheduler.add_job(
+            run_history_backfill,
+            "interval",
+            hours=24,
+            id="history_backfill",
+            # Let the live feeds go first; the archive load takes a while
+            next_run_time=datetime.now(timezone.utc) + timedelta(minutes=1),
+            max_instances=1,
+            coalesce=True,
+            replace_existing=True,
+        )
     _scheduler.start()
     log.info("Scheduler started: first ingest running in background, then every %d min",
              INTERVAL_MINUTES)
