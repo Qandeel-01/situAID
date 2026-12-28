@@ -226,3 +226,71 @@ def test_country_filter_uses_boundaries_and_whole_names(db):
     assert sorted(e["source_id"] for e in tr) == ["offshore", "pazarcik"]
     ne = history.events(db, "severity", 10, country="niger")
     assert [e["title"] for e in ne] == ["FL 2"]
+
+
+class FlakyArchive(Archive):
+    """GDACS as it really behaves: 204 for an empty month, plus failures on demand."""
+
+    def __init__(self, *a, fail=(), **k):
+        super().__init__(*a, **k)
+        self.fail = set(fail)          # (eventlist, fromDate) pairs that answer 503
+
+    def handler(self, request):
+        q = request.url.params
+        if "gdacs" in str(request.url) and (q["eventlist"], q["fromDate"]) in self.fail:
+            self.calls.append(str(request.url))
+            return httpx.Response(503, text="busy")
+        r = super().handler(request)
+        if "gdacs" in str(request.url) and not r.json()["features"]:
+            return httpx.Response(204)
+        return r
+
+
+def test_failed_gdacs_month_is_retried_and_empty_month_is_not(db):
+    import history
+    from sqlalchemy import text
+    floods = [gdacs_ev("FL", 7, dt(2024, 2, 10)), gdacs_ev("FL", 8, dt(2024, 4, 10))]
+    arch = FlakyArchive([], floods, fail={("FL", "2024-02-01")})
+
+    st = history.backfill(arch.client(), today=TODAY)
+    assert st["failed"] == 1 and st["percent"] < 100 and st["error"] is None
+    n = lambda: db.execute(text("SELECT COUNT(*) FROM hazard_events WHERE hazard = 'flood'")).scalar()
+    assert n() == 1                                   # April stored, February failed
+    # 204 months count as done (empty), the failed month does not
+    marked = db.execute(text("SELECT COUNT(*) FROM backfill_progress WHERE source = 'gdacs' "
+                             "AND kind = 'flood' AND window_start = '2024-02-01'")).scalar()
+    assert marked == 0
+
+    arch.fail.clear()
+    before = len(arch.calls)
+    st = history.backfill(arch.client(), today=TODAY)
+    again = [c for c in arch.calls[before:] if "gdacs" in c]
+    assert st["failed"] == 0 and st["percent"] == 100.0 and n() == 2
+    assert {c.split("fromDate=")[1][:10] for c in again} == {"2024-02-01", "2025-03-01"}
+
+
+def test_unconfirmed_empty_months_are_fetched_once_more(db):
+    import history
+    from sqlalchemy import text
+    arch = FlakyArchive([], [gdacs_ev("FL", 9, dt(2023, 5, 10))])
+    history.backfill(arch.client(), today=TODAY)
+    # Simulate rows written before this fix: May 2023 recorded empty, unconfirmed
+    db.execute(text("DELETE FROM hazard_events"))
+    db.execute(text("UPDATE backfill_progress SET events = 0, confirmed = false "
+                    "WHERE kind = 'flood' AND window_start = '2023-05-01'"))
+    db.commit()
+    before = len(arch.calls)
+    history.backfill(arch.client(), today=TODAY)
+    assert any("eventlist=FL" in c and "2023-05-01" in c for c in arch.calls[before:])
+    assert db.execute(text("SELECT COUNT(*) FROM hazard_events WHERE hazard = 'flood'")).scalar() == 1
+    before = len(arch.calls)                          # now confirmed: not fetched again
+    history.backfill(arch.client(), today=TODAY)
+    assert not any("2023-05-01" in c for c in arch.calls[before:])
+
+
+def test_feed_get_treats_204_as_empty():
+    import hazard_feeds as feeds
+    c = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(204)))
+    assert feeds._get(c, "https://www.gdacs.org/x") == {"type": "FeatureCollection", "features": []}
+    c = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, text="<html>")))
+    assert feeds._get(c, "https://www.gdacs.org/x") is None

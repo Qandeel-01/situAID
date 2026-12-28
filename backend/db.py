@@ -172,6 +172,11 @@ def init_db() -> None:
                 PRIMARY KEY (source, kind, window_start)
             )
         """))
+        # Windows marked before failed GDACS requests were told apart from empty
+        # months are unconfirmed: an empty one among them is fetched once more.
+        conn.execute(text(
+            "ALTER TABLE backfill_progress ADD COLUMN IF NOT EXISTS confirmed BOOLEAN NOT NULL DEFAULT false"
+        ))
         # Country boundaries (countries.py) and the countries each event touches
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS countries (

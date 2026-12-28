@@ -60,6 +60,9 @@ def _get(client: httpx.Client, url: str) -> dict | None:
     try:
         r = client.get(url, timeout=30)
         r.raise_for_status()
+        # GDACS answers "204 No Content" when nothing matches: an empty result, not a failure
+        if r.status_code == 204 or not r.content.strip():
+            return {"type": "FeatureCollection", "features": []}
         return r.json()
     except (httpx.HTTPError, ValueError) as exc:
         log.warning("Feed request failed (%s): %s", url.split("?")[0], exc)
