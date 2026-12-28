@@ -13,7 +13,7 @@ NASA FIRMS satellite fire detections flow into PostGIS every 30 minutes. An LLM 
 - **All major disaster types** — earthquakes (USGS) plus cyclones, floods, volcanoes, droughts and wildfires from [GDACS](https://www.gdacs.org/) (the UN/EC Global Disaster Alert and Coordination System), refreshed every 15 minutes with Green/Orange/Red alert levels and footprint polygons (cyclone wind zones, flood and drought areas)
 - **Simulation studio** — play out an earthquake (shaking intensity and P/S waves), a wildfire (spread with wind and slope) or a flood (rising water or storm surge) on real terrain anywhere on Earth, with the towns each one reaches; shown as 3D dot terrain or an exploded layer stack
 - **3D globe and guided tour** — MapLibre globe with relief and satellite modes, a time slider back to 2015, and a short first-visit tour (reopen it with the **?** button)
-- **Live fire map** — VIIRS/MODIS detections coloured by fire radiative power, auto-refreshed every 5 minutes
+- **Worldwide satellite fires** — every VIIRS (NOAA-20, NOAA-21, Suomi NPP) and MODIS detection on Earth from NASA FIRMS, refreshed every 30 minutes and served to the map as vector tiles: a heat map when zoomed out, one point per detection when zoomed in. Telegram fire alerts can be limited to a region (`ALERT_BBOX`)
 - **LLM agent** — ask questions in plain English; the agent geocodes, queries the database, and renders results on the map
 - **Flood detection** — on-demand Sentinel-1 SAR change detection via Google Earth Engine; flood polygons stored in PostGIS and rendered as a toggleable map layer
 - **Population exposure** — WorldPop 1 km raster sampled inside a configurable circular buffer
@@ -88,6 +88,8 @@ The agent geocodes locations, queries the live events database, optionally runs 
 | `GET /history/events` | GeoJSON of past disasters, most severe first — same filters plus `order=date&limit=500` |
 | `GET /history/anomalies` | "Is this normal?": last N days vs the same window in earlier years — `?days=30&country=India` |
 | `GET /hazards` | GeoJSON of current disasters (USGS, GDACS, FIRMS) — `?hazard=earthquake,cyclone&days=7&min_alert=orange&bbox=w,s,e,n&footprints=true` |
+| `GET /tiles/fires/{z}/{x}/{y}.pbf` | Satellite fires as Mapbox vector tiles (layer `fires`, `?hours=48`): grid cells with `n` and max `frp` below zoom 6, single detections from zoom 6 |
+| `GET /fires/summary` | Detections and fires in the last `?hours=48`, newest detection time and the FIRMS area |
 | `GET /incidents` | GeoJSON of fire incidents (one polygon per fire) — `?hours=48&bbox=w,s,e,n&min_frp=0` |
 | `POST /ingest` | Run the full pipeline now (FIRMS fetch → clustering → embed → alerts); `409` if a run is already in progress |
 | `POST /chat` | LLM agent — `{"message": "...", "history": [...]}` |

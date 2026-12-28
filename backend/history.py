@@ -65,7 +65,7 @@ def eq_min_mag() -> float:
 # ── Backfill ──────────────────────────────────────────────────────────────────
 
 _status: dict = {"running": False, "windows_total": 0, "windows_done": 0,
-                 "events": 0, "current": None, "finished_at": None, "error": None}
+                 "events": 0, "failed": 0, "current": None, "finished_at": None, "error": None}
 
 
 def status() -> dict:
@@ -92,26 +92,37 @@ def _years(first_year: int, last: date):
 def _done_windows(db, source: str, kind: str) -> set:
     rows = db.execute(text(
         "SELECT window_start FROM backfill_progress WHERE source = :s AND kind = :k"
+        " AND (confirmed OR events > 0)"
     ), {"s": source, "k": kind}).all()
     return {r[0] for r in rows}
 
 
 def _mark_done(db, source, kind, start, end, n):
     db.execute(text("""
-        INSERT INTO backfill_progress (source, kind, window_start, window_end, events)
-        VALUES (:s, :k, :ws, :we, :n)
-        ON CONFLICT (source, kind, window_start) DO UPDATE SET events = :n, done_at = NOW()
+        INSERT INTO backfill_progress (source, kind, window_start, window_end, events, confirmed)
+        VALUES (:s, :k, :ws, :we, :n, true)
+        ON CONFLICT (source, kind, window_start)
+        DO UPDATE SET events = :n, done_at = NOW(), confirmed = true
     """), {"s": source, "k": kind, "ws": start, "we": end, "n": n})
 
 
+class FetchFailed(Exception):
+    """A feed request failed: the window must stay unmarked so the next run retries it."""
+
+
 def _fetch_gdacs_window(client, etype: str, start: date, end: date, depth: int = 0) -> list[dict]:
-    """All GDACS events of one type starting in [start, end), splitting full pages."""
+    """
+    All GDACS events of one type starting in [start, end), splitting full pages.
+    Raises FetchFailed if any request failed (an empty month returns []).
+    """
     time.sleep(REQUEST_DELAY_S)
     levels = GDACS_LEVELS.get(etype, "green;orange;red")
     fc = feeds._get(client, GDACS_WINDOW.format(type=etype, levels=levels,
                                                 start=start, end=end - timedelta(days=1)))
-    rows = feeds.parse_gdacs(fc) if fc else []
-    if fc and len(fc.get("features", [])) >= GDACS_PAGE_CAP and (end - start).days > 1 and depth < 8:
+    if fc is None:
+        raise FetchFailed(f"GDACS {etype} {start:%Y-%m-%d}")
+    rows = feeds.parse_gdacs(fc)
+    if len(fc.get("features", [])) >= GDACS_PAGE_CAP and (end - start).days > 1 and depth < 8:
         mid = start + (end - start) / 2
         return (_fetch_gdacs_window(client, etype, start, mid, depth + 1)
                 + _fetch_gdacs_window(client, etype, mid, end, depth + 1))
@@ -129,7 +140,7 @@ def backfill(client: httpx.Client | None = None, today: date | None = None) -> d
     usgs_windows = list(_years(start_year(), today))
     gdacs_windows = [(t, w) for t in feeds.GDACS_TYPES for w in _months(first, today)]
     _status.update(running=True, windows_total=len(usgs_windows) + len(gdacs_windows),
-                   windows_done=0, events=0, error=None, finished_at=None)
+                   windows_done=0, events=0, failed=0, error=None, finished_at=None)
     try:
         with SessionLocal() as db:
             countries.ensure_loaded(db)
@@ -142,6 +153,7 @@ def backfill(client: httpx.Client | None = None, today: date | None = None) -> d
                 time.sleep(REQUEST_DELAY_S)
                 fc = feeds._get(client, FDSN.format(start=ws, end=we, mag=eq_min_mag()))
                 if fc is None:
+                    _status["failed"] += 1
                     continue          # leave unmarked: retried next run
                 rows = list({r["source_id"]: r for r in feeds.parse_usgs(fc)}.values())
                 for i in range(0, len(rows), 2000):
@@ -159,7 +171,12 @@ def backfill(client: httpx.Client | None = None, today: date | None = None) -> d
                     _status["windows_done"] += 1
                     continue
                 _status["current"] = f"GDACS {kind} {ws:%Y-%m}"
-                rows = _fetch_gdacs_window(client, etype, ws, we)
+                try:
+                    rows = _fetch_gdacs_window(client, etype, ws, we)
+                except FetchFailed as exc:
+                    log.warning("History: %s failed, retried next run", exc)
+                    _status["failed"] += 1
+                    continue
                 if etype == "EQ":
                     rows = feeds._merge_gdacs_earthquakes(db, rows)
                 rows = list({r["source_id"]: r for r in rows}.values())

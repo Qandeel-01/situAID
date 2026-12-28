@@ -2,7 +2,7 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
@@ -129,6 +129,82 @@ def trigger_ingest():
     except scheduler.IngestBusy:
         raise HTTPException(status_code=409, detail="An ingest run is already in progress")
     return {"inserted": inserted, "ingest": scheduler.status()}
+
+
+# ── Satellite fires as vector tiles (worldwide: ~200k detections in 48 h) ──────
+
+_MVT_EXTENT = 4096
+_WORLD_M = 40075016.685578488      # Web Mercator width in metres
+FIRE_TILE_RAW_ZOOM = 6             # below this, detections are summed into grid cells
+
+
+@app.get("/tiles/fires/{z}/{x}/{y}.pbf")
+def fire_tiles(z: int, x: int, y: int,
+               hours: int = Query(48, ge=1, le=168),
+               db: Session = Depends(get_db)):
+    """
+    Mapbox vector tile, layer 'fires'. From zoom 6 one point per detection (id, frp,
+    confidence, source, incident_id, detected_at); below that one point per grid
+    cell (1/128 of the tile) with n = detections and frp = the strongest.
+    """
+    if not (0 <= z <= 16 and 0 <= x < 2 ** z and 0 <= y < 2 ** z):
+        raise HTTPException(status_code=404, detail="No such tile")
+    params = {"z": z, "x": x, "y": y, "hours": hours, "ext": _MVT_EXTENT}
+    base = """
+        WITH b AS (SELECT ST_TileEnvelope(:z, :x, :y) AS env),
+        pts AS (
+            SELECT e.*, ST_Transform(e.geom, 3857) AS g3857
+            FROM events e, b
+            WHERE e.hazard = 'fire'
+              AND e.detected_at >= NOW() - make_interval(hours => :hours)
+              AND e.geom && ST_Transform(b.env, 4326)
+              AND ST_Y(e.geom) BETWEEN -85 AND 85
+        )
+    """
+    if z >= FIRE_TILE_RAW_ZOOM:
+        sql = base + """
+            SELECT ST_AsMVT(t, 'fires', :ext, 'g') FROM (
+                SELECT ST_AsMVTGeom(p.g3857, b.env, :ext, 64, true) AS g,
+                       p.id, p.frp, p.confidence, p.source, p.incident_id, 1 AS n,
+                       to_char(p.detected_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI"Z"') AS detected_at
+                FROM pts p, b
+            ) t WHERE g IS NOT NULL
+        """
+    else:
+        params["cell"] = _WORLD_M / 2 ** z / 128
+        sql = base + """
+            , cells AS (
+                SELECT ST_SnapToGrid(g3857, :cell) AS g, COUNT(*) AS n, MAX(frp) AS frp
+                FROM pts GROUP BY 1
+            )
+            SELECT ST_AsMVT(t, 'fires', :ext, 'g') FROM (
+                SELECT ST_AsMVTGeom(c.g, b.env, :ext, 64, true) AS g, c.n, c.frp
+                FROM cells c, b
+            ) t WHERE g IS NOT NULL
+        """
+    tile = db.execute(text(sql), params).scalar() or b""
+    return Response(content=bytes(tile), media_type="application/vnd.mapbox-vector-tile",
+                    headers={"Cache-Control": "public, max-age=300"})
+
+
+@app.get("/fires/summary")
+def fire_summary(hours: int = Query(48, ge=1, le=168), db: Session = Depends(get_db)):
+    """Counts behind the map's fire layer, plus the area FIRMS is fetched for."""
+    from ingest import area
+    row = db.execute(text("""
+        SELECT
+            (SELECT COUNT(*) FROM events
+              WHERE hazard = 'fire' AND detected_at >= NOW() - make_interval(hours => :h)) AS detections,
+            (SELECT COUNT(*) FROM fire_incidents
+              WHERE merged_into IS NULL AND last_seen >= NOW() - make_interval(hours => :h)) AS fires,
+            (SELECT MAX(detected_at) FROM events WHERE hazard = 'fire') AS latest
+    """), {"h": hours}).mappings().one()
+    try:
+        where = area()
+    except ValueError:
+        where = "invalid AOI_BBOX"
+    return {"hours": hours, "detections": int(row["detections"]), "fires": int(row["fires"]),
+            "latest": row["latest"].isoformat() if row["latest"] else None, "area": where}
 
 
 @app.get("/incidents")

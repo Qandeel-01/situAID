@@ -60,7 +60,7 @@ const alertColorExpr = ["match", ["get", "alert_level"],
 // ── Component ─────────────────────────────────────────────────────────────────
 
 export default function LiveMap({
-  hazards, hazardVisible, fires, showFires, agentLayers, flyTarget, basemap, terrain3d, onSimulate,
+  hazards, hazardVisible, fireTiles, showFires, agentLayers, flyTarget, basemap, terrain3d, onSimulate,
 }) {
   const mapRef = useRef(null);
   const [popup, setPopup] = useState(null);
@@ -117,7 +117,6 @@ export default function LiveMap({
       .map((f) => ({ type: "Feature", geometry: f.properties.footprint,
                      properties: { alert_level: f.properties.alert_level || "none" } })),
   }), [visible]);
-  const fireFc = useMemo(() => ({ type: "FeatureCollection", features: showFires ? fires : [] }), [fires, showFires]);
 
   // Pulse the halo under Orange/Red events
   useEffect(() => {
@@ -190,22 +189,29 @@ export default function LiveMap({
                paint={{ "raster-brightness-max": 0.75, "raster-saturation": -0.25 }} />
       </Source>
 
-      {/* FIRMS fires: glowing heat at world scale, points when zoomed in */}
-      <Source id="fires" type="geojson" data={fireFc}>
-        <Layer id="fire-heat" type="heatmap" maxzoom={9} beforeId="waterway_label"
+      {/* FIRMS fires, worldwide, as vector tiles: below zoom 6 each point is a grid cell
+          (n = detections in it), from zoom 6 one point per detection */}
+      <Source id="fires" type="vector" tiles={[fireTiles]} minzoom={0} maxzoom={12}>
+        <Layer id="fire-heat" type="heatmap" source-layer="fires" maxzoom={7.5} beforeId="waterway_label"
+               layout={{ visibility: showFires ? "visible" : "none" }}
                paint={{
-                 "heatmap-weight": ["interpolate", ["linear"], ["coalesce", ["get", "frp"], 5], 0, 0.2, 50, 0.7, 300, 1],
+                 "heatmap-weight": ["*",
+                   ["interpolate", ["linear"], ["coalesce", ["get", "frp"], 5], 0, 0.2, 50, 0.7, 300, 1],
+                   ["interpolate", ["linear"], ["coalesce", ["get", "n"], 1], 1, 1, 20, 2.5, 200, 5]],
                  "heatmap-intensity": ["interpolate", ["linear"], ["zoom"], 0, 0.8, 9, 2.2],
                  "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 0, 6, 6, 18, 9, 26],
-                 "heatmap-opacity": ["interpolate", ["linear"], ["zoom"], 7, 0.95, 9, 0],
+                 "heatmap-opacity": ["interpolate", ["linear"], ["zoom"], 5, 0.95, 7.5, 0],
                  "heatmap-color": ["interpolate", ["linear"], ["heatmap-density"],
                    0, "rgba(0,0,0,0)", 0.15, "rgba(120,30,8,0.55)", 0.4, "#c2410c",
                    0.7, "#ff8a3d", 1, "#ffe0a3"],
                }} />
-        <Layer id="fire-glow" type="circle" minzoom={6} beforeId="waterway_label"
-               paint={{ "circle-radius": ["interpolate", ["linear"], ["zoom"], 6, 6, 12, 16],
-                        "circle-color": "#ff7a29", "circle-blur": 1, "circle-opacity": 0.35 }} />
-        <Layer id="fire-points" type="circle" minzoom={6}
+        <Layer id="fire-glow" type="circle" source-layer="fires" minzoom={6} beforeId="waterway_label"
+               layout={{ visibility: showFires ? "visible" : "none" }}
+               paint={{ "circle-radius": ["interpolate", ["linear"], ["zoom"], 6, 4, 12, 14],
+                        "circle-color": "#ff7a29", "circle-blur": 1,
+                        "circle-opacity": ["interpolate", ["linear"], ["zoom"], 6, 0, 7, 0.28] }} />
+        <Layer id="fire-points" type="circle" source-layer="fires" minzoom={6}
+               layout={{ visibility: showFires ? "visible" : "none" }}
                paint={{
                  "circle-radius": ["interpolate", ["linear"], ["zoom"], 6, 2, 12, 5],
                  "circle-color": ["step", ["coalesce", ["get", "frp"], 0], "#ffd27a", 10, "#ffa94d", 50, "#ff6a1f", 150, "#e02f0b"],
