@@ -80,7 +80,8 @@ export default function App() {
   const [tourOpen, setTourOpen] = useState(() => !tourSeen());
 
   // ── Live data ──
-  const [fires, setFires] = useState([]);
+  // Fires are served as vector tiles; this holds the counts and a version that refreshes them
+  const [fireInfo, setFireInfo] = useState({ detections: 0, fires: 0, area: "world", v: 0 });
   const [mapPeriod, setMapPeriod] = useState(null);
   const [historyStartYear, setHistoryStartYear] = useState(2015);
   const { features: hazards } = useHazards(mapPeriod);
@@ -99,9 +100,9 @@ export default function App() {
 
   const fetchFires = useCallback(async () => {
     try {
-      const res = await fetch(`${API}/events?hazard=fire&hours=48`);
-      if (res.ok) setFires((await res.json()).features || []);
-    } catch { /* keep the last set */ }
+      const res = await fetch(`${API}/fires/summary?hours=48`);
+      if (res.ok) setFireInfo({ ...(await res.json()), v: Date.now() });
+    } catch { /* keep the last counts */ }
   }, []);
   useEffect(() => {
     fetchFires();
@@ -198,11 +199,11 @@ export default function App() {
 
   return (
     <div style={{ display: "flex", height: "100vh", width: "100vw", overflow: "hidden", background: "var(--bg)" }}>
-      <Rail view={view} setView={setView} fireCount={fires.length} onHelp={() => setTourOpen(true)} />
+      <Rail view={view} setView={setView} fireCount={fireInfo.detections} onHelp={() => setTourOpen(true)} />
       <main style={{ position: "relative", flex: 1, overflow: "hidden" }}>
         {/* Live map stays mounted so it keeps its view and layers */}
         <div data-tour="map" style={{ position: "absolute", inset: 0, visibility: view === "live" ? "visible" : "hidden" }}>
-          <LiveMap hazards={hazards} hazardVisible={hazardVisible} fires={fires} showFires={showFires && !mapPeriod}
+          <LiveMap hazards={hazards} hazardVisible={hazardVisible} fireTiles={`${API}/tiles/fires/{z}/{x}/{y}.pbf?hours=48&v=${fireInfo.v}`} showFires={showFires && !mapPeriod}
                    agentLayers={agentLayers} flyTarget={flyTarget} basemap={basemap} terrain3d={terrain3d}
                    onSimulate={simulate} />
 
@@ -220,7 +221,7 @@ export default function App() {
               <Kpi value={major} label="Orange / Red" />
               <Kpi value={counts.earthquake || 0} label={mapPeriod ? "Earthquakes M5+" : "Earthquakes · 7 d"} />
               <Kpi value={(counts.cyclone || 0) + (counts.flood || 0)} label="Cyclones & floods" />
-              {!mapPeriod && <Kpi value={fires.length.toLocaleString()} label="Fire detections · 48 h" />}
+              {!mapPeriod && <Kpi value={fireInfo.detections.toLocaleString()} label={`Fire detections · 48 h${fireInfo.area === "world" ? " · world" : ""}`} />}
             </div>
           </div>
 
@@ -237,7 +238,7 @@ export default function App() {
             <button className="chip-toggle" aria-pressed={showFires && !mapPeriod} disabled={!!mapPeriod}
                     onClick={() => setShowFires((v) => !v)}>
               <span className="dot" style={{ background: "var(--fire)", boxShadow: "0 0 10px var(--fire)" }} />
-              Satellite fires <span className="count">{mapPeriod ? "live only" : fires.length.toLocaleString()}</span>
+              Satellite fires <span className="count">{mapPeriod ? "live only" : fireInfo.detections.toLocaleString()}</span>
             </button>
             <div style={{ display: "flex", gap: 4, marginTop: 10, flexWrap: "wrap" }}>
               <button className={`pill ${basemap === "dark" ? "active" : ""}`} onClick={() => setBasemap("dark")}>Relief</button>

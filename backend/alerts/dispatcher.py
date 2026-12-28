@@ -108,9 +108,31 @@ def _generate_briefing(event: dict, place: str) -> str:
         return fallback
 
 
+def alert_bbox() -> tuple[float, float, float, float] | None:
+    """
+    ALERT_BBOX (west,south,east,north) limits satellite-fire alerts to one region.
+    Fires are ingested worldwide; without it every strong fire on Earth is alerted.
+    """
+    raw = os.environ.get("ALERT_BBOX", "").strip()
+    if not raw or raw.lower() == "world":
+        return None
+    try:
+        w, s, e, n = (float(x) for x in raw.split(","))
+    except ValueError:
+        log.warning("ALERT_BBOX ignored: expected west,south,east,north")
+        return None
+    return w, s, e, n
+
+
 def _qualifying_fires(db, frp_min: float, max_age_h: int, limit: int) -> list[dict]:
     """Fire incidents above threshold, never alerted, still burning recently."""
-    sql = text("""
+    box = alert_bbox()
+    params = {"frp_min": frp_min, "max_age_h": max_age_h, "limit": limit}
+    region = ""
+    if box:
+        region = "AND ST_Intersects(fi.centroid, ST_MakeEnvelope(:w, :s, :e, :n, 4326))"
+        params.update(zip("wsen", box))
+    sql = text(f"""
         SELECT
             fi.id              AS incident_id,
             fi.max_frp_event_id AS id,
@@ -128,12 +150,11 @@ def _qualifying_fires(db, frp_min: float, max_age_h: int, limit: int) -> list[di
           AND fi.alerted_at IS NULL
           AND fi.max_frp >= :frp_min
           AND fi.last_seen >= NOW() - make_interval(hours => :max_age_h)
+          {region}
         ORDER BY fi.max_frp DESC
         LIMIT :limit
     """)
-    return [dict(r) for r in db.execute(
-        sql, {"frp_min": frp_min, "max_age_h": max_age_h, "limit": limit}
-    ).mappings().all()]
+    return [dict(r) for r in db.execute(sql, params).mappings().all()]
 
 
 def _qualifying_floods(db, flood_min: float, max_age_h: int, limit: int) -> list[dict]:

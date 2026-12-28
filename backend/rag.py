@@ -5,6 +5,7 @@ Embeds text with sentence-transformers (all-MiniLM-L6-v2, 384 dim, local, no API
 Stores vectors in the `documents` table via pgvector's <=> cosine distance operator.
 """
 import logging
+import os
 from functools import lru_cache
 from typing import Optional
 
@@ -82,6 +83,11 @@ def embed_new_events(event_ids: list[int]) -> None:
     if not event_ids:
         return
 
+    # Worldwide ingest brings ~100k fire pixels a day: embedding each one would take
+    # hours, so only strong fires are stored (strongest first, capped per cycle).
+    # Floods are always embedded.
+    min_frp = float(os.environ.get("RAG_FIRE_MIN_FRP", "100"))
+    cap = int(os.environ.get("RAG_MAX_PER_CYCLE", "200"))
     sql = text("""
         SELECT e.id, e.hazard, e.frp, e.detected_at, e.props,
                ST_X(ST_Centroid(e.geom::geometry)) AS lon,
@@ -89,12 +95,15 @@ def embed_new_events(event_ids: list[int]) -> None:
         FROM events e
         -- Skip events that already have a document
         WHERE e.id = ANY(:ids)
+          AND (e.hazard <> 'fire' OR COALESCE(e.frp, 0) >= :min_frp)
           AND NOT EXISTS (
               SELECT 1 FROM documents d WHERE d.ref_event_id = e.id
           )
+        ORDER BY (e.hazard = 'fire'), e.frp DESC NULLS LAST
+        LIMIT :cap
     """)
     with SessionLocal() as db:
-        rows = db.execute(sql, {"ids": event_ids}).mappings().all()
+        rows = db.execute(sql, {"ids": event_ids, "min_frp": min_frp, "cap": cap}).mappings().all()
 
     for r in rows:
         hazard = r["hazard"]

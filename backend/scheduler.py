@@ -101,6 +101,13 @@ def _pipeline_steps() -> int:
         _status["last_error"] = f"ingest: {exc}"
         log.exception("Ingest step failed")
 
+    # 1b. Drop old raw detections (worldwide that is ~100k rows a day); incidents stay
+    try:
+        from ingest import purge_old_fires
+        purge_old_fires()
+    except Exception:
+        log.exception("Fire retention purge failed")
+
     # 2. Group fire pixels into incidents. Runs every cycle (it is a no-op when
     #    nothing is unassigned) so a failed run is repaired by the next one.
     try:
