@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { HAZARD_META, HAZARD_ORDER, HazardIcon, alertMeta } from "./hazards.jsx";
+import { fmtPeople } from "./impact.jsx";
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
 const REFRESH_MS = 60 * 1000;
@@ -57,7 +58,7 @@ async function getJson(path) {
 }
 
 function useDashboardData() {
-  const [data, setData] = useState({ stats: null, incidents: [], alerts: [], health: null, hazards: [] });
+  const [data, setData] = useState({ stats: null, incidents: [], alerts: [], health: null, hazards: [], ranking: [] });
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
   const [updated, setUpdated] = useState(null);
@@ -65,15 +66,16 @@ function useDashboardData() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [stats, inc, al, health, hz] = await Promise.all([
+      const [stats, inc, al, health, hz, rk] = await Promise.all([
         getJson("/stats?days=7"),
-        getJson("/incidents?hours=48"),
+        getJson("/incidents?hours=48&limit=10"),
         getJson("/alerts?limit=6"),
         getJson("/health"),
         getJson("/hazards?days=7&include_fires=false"),
+        getJson("/impact/ranking?days=7&limit=8").catch(() => ({ events: [] })),
       ]);
       setData({ stats, incidents: inc.features || [], alerts: al.alerts || [], health,
-                hazards: hz.features || [] });
+                hazards: hz.features || [], ranking: rk.events || [] });
       setError(null);
       setUpdated(new Date());
     } catch (e) {
@@ -377,6 +379,48 @@ function majorHazards(hazards) {
       new Date(b.properties.started_at) - new Date(a.properties.started_at));
 }
 
+/**
+ * Ranked bars, one series (people in the zone). Broad GDACS alert areas are ranked
+ * after precise zones and marked "upper bound", since they overstate who is affected.
+ */
+function ImpactRanking({ rows, onFocus }) {
+  if (!rows.length) {
+    return <div style={S.muted}>Impact is being calculated for current disasters; check back in a few minutes.</div>;
+  }
+  const max = Math.max(...rows.filter((r) => !r.broad_area).map((r) => r.people_total || 0), 1);
+  return (
+    <div role="list" style={{ display: "grid", gap: 6 }}>
+      {rows.map((r) => {
+        const w = Math.min(100, ((r.people_total || 0) / max) * 100);
+        const a = alertMeta(r.alert_level);
+        const tip = `${r.title}: ${(r.people_total || 0).toLocaleString()} people in ${r.zone_label?.toLowerCase()}` +
+          (r.broad_area ? " (broad alert area, upper bound)" : "");
+        return (
+          <div key={r.id} role="listitem" tabIndex={0} title={tip} style={{ ...S.clickRow, display: "grid",
+               gridTemplateColumns: "minmax(180px, 2fr) 3fr 90px", gap: 12, alignItems: "center", padding: "4px 2px" }}
+               onClick={() => onFocus({ lat: r.lat, lon: r.lon })}
+               onKeyDown={(e) => e.key === "Enter" && onFocus({ lat: r.lat, lon: r.lon })}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+              <HazardIcon hazard={r.hazard} size={14} style={{ color: a.color, flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.title}</span>
+            </div>
+            <div style={{ height: 10, background: "rgba(155,175,208,0.10)", borderRadius: 4 }}>
+              <div style={{ width: `${r.broad_area ? 100 : w}%`, height: "100%", borderRadius: 4,
+                            background: r.broad_area
+                              ? "repeating-linear-gradient(45deg, #338ced 0 4px, rgba(51,140,237,0.35) 4px 8px)"
+                              : "#338ced" }} />
+            </div>
+            <div style={{ textAlign: "right", fontVariantNumeric: "tabular-nums", fontWeight: 600 }}>
+              {fmtPeople(r.people_total)}
+              {r.broad_area && <div style={{ fontSize: 10.5, fontWeight: 400, color: T.text2 }}>upper bound</div>}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function MajorHazards({ hazards, onFocus }) {
   const rows = majorHazards(hazards).slice(0, 12);
   if (!rows.length) return <div style={S.muted}>No current disasters in the feeds.</div>;
@@ -389,6 +433,7 @@ function MajorHazards({ hazards, onFocus }) {
             <th style={S.th}>Alert</th>
             <th style={S.th}>Severity</th>
             <th style={S.th}>Where</th>
+            <th style={{ ...S.th, textAlign: "right" }} title="People living in the impact zone (WorldPop 2020)">People in zone</th>
             <th style={S.th}>Started</th>
           </tr>
         </thead>
@@ -408,6 +453,10 @@ function MajorHazards({ hazards, onFocus }) {
                 <td style={S.td}><span style={{ color: a.color }} aria-hidden="true">●</span> {p.alert_level || "—"}</td>
                 <td style={{ ...S.td, whiteSpace: "normal" }}>{p.severity_text || "—"}</td>
                 <td style={{ ...S.td, whiteSpace: "normal" }}>{p.place || p.country || "—"}</td>
+                <td style={{ ...S.td, textAlign: "right", fontVariantNumeric: "tabular-nums" }}
+                    title={p.people_upper_bound ? "Broad alert area: an upper bound, not the people actually affected" : undefined}>
+                  {p.people_affected == null ? "…" : (p.people_upper_bound ? "≤ " : "") + fmtPeople(p.people_affected)}
+                </td>
                 <td style={S.td}>{fmtAgo(p.started_at)}</td>
               </tr>
             );
@@ -438,7 +487,7 @@ function RecentAlerts({ alerts }) {
 // ── Page ──────────────────────────────────────────────────────────────────────
 
 export default function Dashboard({ onFocusFire }) {
-  const { stats, incidents, alerts, health, hazards, error, loading, updated, reload } = useDashboardData();
+  const { stats, incidents, alerts, health, hazards, ranking, error, loading, updated, reload } = useDashboardData();
   const k = stats?.kpis || {};
   const top = stats?.strongest_fire;
   const daily = stats?.daily || [];
@@ -471,6 +520,11 @@ export default function Dashboard({ onFocusFire }) {
       <Card title="Major disasters" style={{ marginBottom: 12 }}
             subtitle="Orange/Red alerts, M6+ earthquakes and current cyclones, floods, volcanoes and droughts (USGS, GDACS) · click a row to view it on the map">
         <MajorHazards hazards={hazards} onFocus={onFocusFire} />
+      </Card>
+
+      <Card title="Most people affected" style={{ marginBottom: 12 }}
+            subtitle="Current disasters by people living in their impact zone (WorldPop 2020) · click a row to view it on the map">
+        <ImpactRanking rows={ranking} onFocus={onFocusFire} />
       </Card>
 
       <h2 style={S.sectionTitle}>Wildfires (satellite)</h2>

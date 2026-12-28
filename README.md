@@ -6,6 +6,12 @@ Real-time multi-hazard monitoring you can **chat with**: earthquakes, tropical c
 
 NASA FIRMS satellite fire detections flow into PostGIS every 30 minutes. An LLM agent answers natural-language questions, maps on-demand Sentinel-1 SAR flood extents via Google Earth Engine, estimates population exposure, and sends proactive Telegram alerts when new high-severity events are detected. A vector RAG store (pgvector) gives the agent memory of past events.
 
+![Dashboard: current disasters, the people in each impact zone, and the disasters affecting the most people](docs/screenshots/dashboard.png)
+
+| Impact of one disaster (map popup) | Satellite fires and pipeline status |
+|---|---|
+| ![Popup for a flood in Ecuador: 9.2 million people in the zone, facility counts and hospital names, with the zone outlined on the map](docs/screenshots/impact-popup.png) | ![Dashboard fire section: active fires, daily detections, largest fires and pipeline status](docs/screenshots/dashboard-fires.png) |
+
 ---
 
 ## Features
@@ -14,6 +20,7 @@ NASA FIRMS satellite fire detections flow into PostGIS every 30 minutes. An LLM 
 - **Simulation studio** — play out an earthquake (shaking intensity and P/S waves), a wildfire (spread with wind and slope) or a flood (rising water or storm surge) on real terrain anywhere on Earth, with the towns each one reaches; shown as 3D dot terrain or an exploded layer stack
 - **3D globe and guided tour** — MapLibre globe with relief and satellite modes, a time slider back to 2015, and a short first-visit tour (reopen it with the **?** button)
 - **Worldwide satellite fires** — every VIIRS (NOAA-20, NOAA-21, Suomi NPP) and MODIS detection on Earth from NASA FIRMS, refreshed every 30 minutes and served to the map as vector tiles: a heat map when zoomed out, one point per detection when zoomed in. Telegram fire alerts can be limited to a region (`ALERT_BBOX`)
+- **People and facilities affected** — for every disaster, the people living in its impact zone (WorldPop 2020, 1 km, by country; by shaking intensity for earthquakes) and the hospitals, schools, fire and police stations, power plants, water works and airports inside it (OpenStreetMap). Shown in each map popup, ranked on the dashboard, and available to the chat agent
 - **LLM agent** — ask questions in plain English; the agent geocodes, queries the database, and renders results on the map
 - **Flood detection** — on-demand Sentinel-1 SAR change detection via Google Earth Engine; flood polygons stored in PostGIS and rendered as a toggleable map layer
 - **Population exposure** — WorldPop 1 km raster sampled inside a configurable circular buffer
@@ -90,7 +97,9 @@ The agent geocodes locations, queries the live events database, optionally runs 
 | `GET /hazards` | GeoJSON of current disasters (USGS, GDACS, FIRMS) — `?hazard=earthquake,cyclone&days=7&min_alert=orange&bbox=w,s,e,n&footprints=true` |
 | `GET /tiles/fires/{z}/{x}/{y}.pbf` | Satellite fires as Mapbox vector tiles (layer `fires`, `?hours=48`): grid cells with `n` and max `frp` below zoom 6, single detections from zoom 6 |
 | `GET /fires/summary` | Detections and fires in the last `?hours=48`, newest detection time and the FIRMS area |
-| `GET /incidents` | GeoJSON of fire incidents (one polygon per fire) — `?hours=48&bbox=w,s,e,n&min_frp=0` |
+| `GET /incidents` | GeoJSON of fire incidents (one polygon per fire) — `?hours=48&bbox=w,s,e,n&min_frp=0&limit=2000` |
+| `GET /impact/{kind}/{id}` | People and facilities in a disaster's impact zone — `kind=hazard` (a `/hazards` id) or `fire` (an incident id), `?facilities=true`. The first call can take up to a minute |
+| `GET /impact/ranking` | Current disasters by people in their impact zone — `?days=7&limit=20`; broad alert areas (> 300,000 km²) last, flagged `broad_area` |
 | `POST /ingest` | Run the full pipeline now (FIRMS fetch → clustering → embed → alerts); `409` if a run is already in progress |
 | `POST /chat` | LLM agent — `{"message": "...", "history": [...]}` |
 | `POST /detect/flood` | Direct flood detection — `{"bbox":[w,s,e,n], "event_date":"YYYY-MM-DD"}` |
@@ -159,6 +168,21 @@ All inputs are free and need no key: elevation from the AWS Terrain Tiles (cache
 | Flood | Priority-flood "connected bathtub": the rise at which water from the chosen point reaches each cell |
 
 These are screening models: one fuel everywhere, no defences or drainage, no building damage. Each result lists its assumptions under "Model and limits".
+
+## Impact: people and facilities affected
+
+| Disaster | Impact zone |
+|---|---|
+| Earthquake | Predicted shaking of intensity VI or more (the simulation's Allen, Wald & Worden model), split into VI, VII and VIII+ bands |
+| Cyclone, flood, drought, wildfire | The GDACS alert footprint; without one, 100, 50, 100 or 10 km around the event |
+| Volcano | 30 km around the volcano |
+| Satellite fire | The fire's outline plus 5 km |
+
+**People** are summed from the WorldPop 2020 UN-adjusted 1 km rasters of every country the zone touches. Each country's file (1-180 MB) is downloaded on first use and kept in `POP_CACHE_DIR`. Counts for current disasters are refreshed after each hazard feed cycle (`IMPACT_MAX_PER_CYCLE` per cycle, Orange/Red first). These are people *living in the zone*, not casualties; for very broad alert areas the count is an upper bound and is marked so.
+
+**Facilities** come from OpenStreetMap through the Overpass API (`OVERPASS_URLS`, two public mirrors by default), looked up when an event is opened and cached for 7 days. Zones larger than `IMPACT_FACILITY_MAX_KM2` (150,000 km²) are skipped. OpenStreetMap coverage varies by country, so the counts are a minimum.
+
+Results are cached in the `impacts` table and recomputed when the zone changes.
 
 ## Fire clustering
 

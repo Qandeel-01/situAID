@@ -78,4 +78,19 @@ def query_hazards(
                 "lon": r["lon"], "lat": r["lat"], "footprint": r["footprint"],
                 "has_footprint": True,
             })
+
+    # People in each event's impact zone, where already computed (impact.py)
+    keys = [f"fire:{r['source_id']}" if r["source"] == "firms" else f"hazard:{r['id']}" for r in rows]
+    if keys and _has_impacts(db):
+        people = {k: (p, broad) for k, p, broad in db.execute(text("""
+            SELECT key, people_total, (result -> 'zone' ->> 'area_km2')::float > 300000
+            FROM impacts WHERE key = ANY(:k)"""), {"k": keys}).all()}
+        for r, k in zip(rows, keys):
+            p, broad = people.get(k, (None, False))
+            r["people_affected"] = p
+            r["people_upper_bound"] = bool(broad)      # broad alert area: an upper bound
     return rows
+
+
+def _has_impacts(db) -> bool:
+    return bool(db.execute(text("SELECT to_regclass('public.impacts') IS NOT NULL")).scalar())

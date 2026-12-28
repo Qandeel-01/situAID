@@ -151,6 +151,23 @@ TOOL_SCHEMAS = [
         },
     },
     {
+        "name": "disaster_impact",
+        "description": (
+            "People and facilities in the impact zone of one disaster: population (WorldPop "
+            "2020, by country; by shaking intensity for earthquakes) and OpenStreetMap "
+            "hospitals, schools, fire/police stations, power plants, water works and airports, "
+            "with names of hospitals, power plants and airports. Pass the event id from "
+            "search_hazards (a number, or 'firms-<n>' for a satellite fire). Can take up to a minute."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "event_id": {"type": "string", "description": "id from search_hazards results"},
+            },
+            "required": ["event_id"],
+        },
+    },
+    {
         "name": "population_exposure",
         "description": (
             "Estimate the number of people within a circular radius of a point "
@@ -364,6 +381,7 @@ def search_hazards(hazards: list | None = None, bbox: list | None = None,
 
     def compact(r):
         return {
+            "id": r["id"],
             "type": r["hazard"],
             "title": r["title"],
             "alert_level": r["alert_level"],
@@ -373,6 +391,7 @@ def search_hazards(hazards: list | None = None, bbox: list | None = None,
             "lat": round(r["lat"], 3),
             "lon": round(r["lon"], 3),
             "source": r["source"],
+            **({"people_in_zone": r["people_affected"]} if r.get("people_affected") is not None else {}),
             **({"tsunami": True} if (r["props"] or {}).get("tsunami") else {}),
         }
 
@@ -443,6 +462,45 @@ def compare_to_normal(days: int = 30, hazards: list | None = None,
     with SessionLocal() as db:
         res = history.anomalies(db, int(days or 30), hazards=hazards, country=country, bbox=bbox)
     return {"window_days": int(days or 30), "by_type": res}
+
+
+def disaster_impact(event_id) -> dict:
+    """People and facilities in one disaster's impact zone (impact.py), compact for the model."""
+    import impact
+    raw = str(event_id).strip()
+    kind, ident = ("fire", raw.split("-", 1)[1]) if raw.startswith("firms-") else ("hazard", raw)
+    try:
+        ident = int(ident)
+    except ValueError:
+        return {"error": f"Unknown event id {event_id!r}; use an id from search_hazards."}
+    with SessionLocal() as db:
+        r = impact.impact(db, kind, ident, with_facilities=True)
+    if r is None:
+        return {"error": f"No event with id {event_id}."}
+    p, f = r["people"], r.get("facilities") or {}
+    out = {
+        "title": r["title"],
+        "impact_zone": r["zone"]["label"],
+        "zone_area_km2": r["zone"]["area_km2"],
+        "people_in_zone": p["total"],
+        "by_country": [(c["name"], c["people"]) for c in p["by_country"][:5]],
+        "population_source": p["source"],
+        "_geojson": {"type": "FeatureCollection", "features": [] if not r["zone"]["geometry"] else [
+            {"type": "Feature", "geometry": r["zone"]["geometry"],
+             "properties": {"people": p["total"], "label": r["zone"]["label"]}}]},
+    }
+    if p.get("bands"):
+        out["people_by_shaking"] = [(b["label"], b["words"], b["people"]) for b in p["bands"]]
+    if p.get("note"):
+        out["note"] = p["note"]
+    if f.get("counts"):
+        out["facilities"] = {c["label"]: c["count"] for c in f["counts"]}
+        out["hospitals"] = [h["name"] for h in f["named"]["hospitals"][:8]]
+        out["power_plants"] = [h["name"] for h in f["named"]["power_plants"][:5]]
+        out["airports"] = [f'{a["name"]} ({a.get("iata")})' for a in f["named"]["airports"][:5]]
+    elif f.get("note"):
+        out["facilities_note"] = f["note"]
+    return out
 
 
 def population_exposure(lon: float, lat: float, radius_km: float) -> dict:
