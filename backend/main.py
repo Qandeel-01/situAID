@@ -207,11 +207,39 @@ def fire_summary(hours: int = Query(48, ge=1, le=168), db: Session = Depends(get
             "latest": row["latest"].isoformat() if row["latest"] else None, "area": where}
 
 
+# ── Impact: people and facilities affected ────────────────────────────────────
+
+@app.get("/impact/ranking")
+def impact_ranking(days: int = Query(7, ge=1, le=60), limit: int = Query(20, ge=1, le=100),
+                   db: Session = Depends(get_db)):
+    """Current disasters ranked by the people in their impact zone (computed in the background)."""
+    import impact
+    return {"events": impact.ranking(db, days, limit), "source": impact.POP_SOURCE}
+
+
+@app.get("/impact/{kind}/{ident}")
+def get_impact(kind: str, ident: int, facilities: bool = Query(True), db: Session = Depends(get_db)):
+    """
+    People and facilities in the impact zone of a hazard event (kind=hazard, the
+    /hazards id) or a satellite fire (kind=fire, the incident id). The first call for
+    an event can take 10-60 s (population data download, OpenStreetMap lookup).
+    """
+    import impact
+    try:
+        out = impact.impact(db, kind, ident, with_facilities=facilities)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if out is None:
+        raise HTTPException(status_code=404, detail="No such event")
+    return out
+
+
 @app.get("/incidents")
 def get_incidents(
     hours: int = Query(48, ge=1, le=720),
     bbox: Optional[str] = Query(None, description="w,s,e,n"),
     min_frp: float = Query(0, ge=0),
+    limit: int = Query(2000, ge=1, le=2000, description="strongest fires first"),
     db: Session = Depends(get_db),
 ):
     """GeoJSON of fire incidents (clustered FIRMS pixels), one feature per fire, as its extent."""
@@ -220,7 +248,7 @@ def get_incidents(
         "last_seen >= NOW() - (:hours * INTERVAL '1 hour')",
         "COALESCE(max_frp, 0) >= :min_frp",
     ]
-    params: dict = {"hours": hours, "min_frp": min_frp}
+    params: dict = {"hours": hours, "min_frp": min_frp, "limit": limit}
     if bbox:
         try:
             w, s, e, n = [float(x) for x in bbox.split(",")]
@@ -236,7 +264,7 @@ def get_incidents(
         FROM fire_incidents
         WHERE {" AND ".join(filters)}
         ORDER BY max_frp DESC NULLS LAST
-        LIMIT 2000
+        LIMIT :limit
     """)
     rows = db.execute(sql, params).mappings().all()
     return {

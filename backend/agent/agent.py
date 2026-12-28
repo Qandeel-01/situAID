@@ -11,6 +11,7 @@ from agent.tools import (
     TOOL_SCHEMAS,
     detect_flood,
     geocode,
+    disaster_impact,
     population_exposure,
     search_context,
     search_hazards,
@@ -28,7 +29,7 @@ coordinators, with access to:
 droughts and wildfires (GDACS, with Green/Orange/Red alert levels that reflect population exposure)
 - Live satellite fire detection data (FIRMS VIIRS/MODIS)
 - On-demand Sentinel-1 SAR flood mapping (Google Earth Engine)
-- WorldPop population exposure estimates
+- Impact of each disaster: people in its impact zone (WorldPop) and facilities (OpenStreetMap)
 
 Use tools to answer questions about hazards, locations, and population risk. Guidelines:
 - Always geocode a named place before searching or detecting in it.
@@ -45,7 +46,11 @@ count, the multi-year average and the verdict.
 plus the strongest fire (max FRP in MW, number of detections) and its cardinal direction from the location.
 - For floods: call detect_flood with the geocoded bbox and the best date from the user's phrasing \
 (e.g. "end of August 2025" → "2025-08-28"). This takes ~60 seconds — do not apologise for delay.
-- For population exposure: state the estimate clearly; note if data is unavailable.
+- For people or facilities affected by a disaster ("how many people", "which hospitals", \
+"most affected"): find it with search_hazards, then call disaster_impact with its id. Say these are \
+people living in the impact zone (exposed), not casualties; name the zone (e.g. strong shaking VI+), \
+give the top countries, facility counts and a few hospital names, and repeat any upper-bound note.
+- For population exposure around a point: state the estimate clearly; note if data is unavailable.
 - If no events are found or flood area is zero, say so directly.
 - For historical questions or past events: call search_context first to retrieve stored context.
 - Be concise: 2–4 sentences. No preamble."""
@@ -92,6 +97,14 @@ def _execute_tool(name: str, args: dict, map_layers: list):
 
     if name == "compare_to_normal":
         return compare_to_normal(**args)
+
+    if name == "disaster_impact":
+        result = disaster_impact(**args)
+        geojson = result.pop("_geojson", None)
+        if geojson and geojson["features"]:
+            map_layers.append({"name": f"Impact zone · {result.get('title', '')}"[:80],
+                               "geojson": geojson, "style": {"type": "buffer"}})
+        return result
 
     if name == "population_exposure":
         result = population_exposure(**args)

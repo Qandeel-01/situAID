@@ -3,6 +3,7 @@ import Map, { Layer, NavigationControl, Popup, Source } from "react-map-gl/mapli
 import "maplibre-gl/dist/maplibre-gl.css";
 import { ALERT_META, HazardPopup, alertMeta } from "../hazards.jsx";
 import { ICON_PATHS } from "../ui/icons.jsx";
+import { ImpactPanel } from "../impact.jsx";
 
 export const DARK_STYLE = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json";
 export const TERRARIUM = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png";
@@ -64,6 +65,9 @@ export default function LiveMap({
 }) {
   const mapRef = useRef(null);
   const [popup, setPopup] = useState(null);
+  const [zone, setZone] = useState(null);      // impact zone of the open popup's event
+  const zoneFc = useMemo(() => ({ type: "FeatureCollection",
+    features: zone ? [{ type: "Feature", geometry: zone, properties: {} }] : [] }), [zone]);
   const [cursor, setCursor] = useState("");
 
   // Set up as soon as the map exists: symbol layers ask for their images before the
@@ -152,6 +156,10 @@ export default function LiveMap({
     if (!f) { setPopup(null); return; }
     const [lon, lat] = f.geometry.type === "Point" ? f.geometry.coordinates : [e.lngLat.lng, e.lngLat.lat];
     setPopup({ lon, lat, layer: f.layer.id, p: f.properties });
+    // The popup (with its impact panel) opens above the point: make room below the headline card
+    const m = mapRef.current;
+    const want = Math.min(680, (m?.getContainer().clientHeight ?? 0) - 80);
+    if (m && e.point.y < want) m.panBy([0, e.point.y - want], { duration: 600 });
   }, []);
 
   return (
@@ -187,6 +195,14 @@ export default function LiveMap({
         <Layer id="satellite" type="raster" beforeId="waterway"
                layout={{ visibility: basemap === "satellite" ? "visible" : "none" }}
                paint={{ "raster-brightness-max": 0.75, "raster-saturation": -0.25 }} />
+      </Source>
+
+      {/* Impact zone of the event whose popup is open */}
+      <Source id="impact-zone" type="geojson" data={zoneFc}>
+        <Layer id="impact-zone-fill" type="fill" beforeId="waterway_label"
+               paint={{ "fill-color": "#e3c39d", "fill-opacity": 0.12 }} />
+        <Layer id="impact-zone-line" type="line"
+               paint={{ "line-color": "#e3c39d", "line-width": 1.6, "line-dasharray": [2, 1.5], "line-opacity": 0.9 }} />
       </Source>
 
       {/* FIRMS fires, worldwide, as vector tiles: below zoom 6 each point is a grid cell
@@ -254,12 +270,13 @@ export default function LiveMap({
       })}
 
       {popup && (
-        <Popup longitude={popup.lon} latitude={popup.lat} onClose={() => setPopup(null)} maxWidth="320px"
+        <Popup longitude={popup.lon} latitude={popup.lat} onClose={() => { setPopup(null); setZone(null); }} maxWidth="350px"
                closeOnClick={false} offset={16}>
           {popup.layer === "hazard-icons" ? (
-            <HazardPopup p={popup.p} onSimulate={(p) => { setPopup(null); onSimulate(p, popup); }} />
+            <HazardPopup key={popup.p.id} p={popup.p} onZone={setZone}
+                         onSimulate={(p) => { setPopup(null); onSimulate(p, popup); }} />
           ) : popup.layer === "fire-points" ? (
-            <div style={{ fontSize: 12.5, lineHeight: 1.55, minWidth: 200 }}>
+            <div style={{ fontSize: 12.5, lineHeight: 1.55, minWidth: 260, maxWidth: 320 }}>
               <div className="eyebrow" style={{ color: "var(--fire)" }}>Satellite fire detection</div>
               <div style={{ fontWeight: 600, fontSize: 14, margin: "4px 0" }}>
                 {popup.p.frp ? `${Number(popup.p.frp).toFixed(1)} MW` : "FRP n/a"}
@@ -271,6 +288,9 @@ export default function LiveMap({
                       onClick={() => { setPopup(null); onSimulate({ hazard: "wildfire" }, popup); }}>
                 Simulate spread
               </button>
+              {popup.p.incident_id != null && (
+                <ImpactPanel key={popup.p.incident_id} kind="fire" id={popup.p.incident_id} onZone={setZone} />
+              )}
             </div>
           ) : (
             <div style={{ fontSize: 12.5 }}>{popup.p.title || popup.p.name || "Feature"}</div>

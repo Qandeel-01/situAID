@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { ImpactPanel } from "./impact.jsx";
 import { Icon } from "./ui/icons.jsx";
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
@@ -66,11 +67,11 @@ function fmtDate(iso) {
   return iso ? new Date(iso).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "—";
 }
 
-export function HazardPopup({ p, onSimulate }) {
+export function HazardPopup({ p, onSimulate, onZone }) {
   const a = alertMeta(p.alert_level);
   const canSim = p.hazard === "earthquake" || p.hazard === "flood" || p.hazard === "wildfire";
   return (
-    <div style={{ minWidth: 230, maxWidth: 290, fontSize: 12.5, lineHeight: 1.55 }}>
+    <div style={{ minWidth: 260, maxWidth: 320, fontSize: 12.5, lineHeight: 1.55 }}>
       <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
         <span style={{ color: a.color, display: "flex" }}><HazardIcon hazard={p.hazard} size={18} /></span>
         <span className="eyebrow" style={{ color: a.color }}>{a.label}</span>
@@ -82,6 +83,7 @@ export function HazardPopup({ p, onSimulate }) {
         {(p.place || p.country) && <div>{p.place || p.country}</div>}
         <div>Started {fmtDate(p.started_at)} · {p.source === "usgs" ? "USGS" : "GDACS"}</div>
       </div>
+      {p.id != null && p.source !== "firms" && <ImpactPanel kind="hazard" id={p.id} onZone={onZone} />}
       <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
         {canSim && onSimulate && (
           <button className="pill accent" onClick={() => onSimulate(p)}>

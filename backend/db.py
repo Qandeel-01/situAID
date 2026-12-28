@@ -172,6 +172,16 @@ def init_db() -> None:
                 PRIMARY KEY (source, kind, window_start)
             )
         """))
+        # Cached impact of a disaster: people (and facilities) in its impact zone
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS impacts (
+                key          TEXT PRIMARY KEY,
+                zone_hash    TEXT NOT NULL,
+                people_total BIGINT,
+                result       JSONB NOT NULL,
+                computed_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """))
         # Windows marked before failed GDACS requests were told apart from empty
         # months are unconfirmed: an empty one among them is fetched once more.
         conn.execute(text(

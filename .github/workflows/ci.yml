@@ -49,11 +49,11 @@ jobs:
           cache-dependency-path: backend/requirements.txt
 
       # Skip the heavy runtime-only packages (PyTorch via sentence-transformers,
-      # rasterio, Earth Engine): the code imports them lazily inside the functions
-      # that use them, and the tests don't call those. Every other pin is kept.
+      # Earth Engine): the code imports them lazily inside the functions that use
+      # them, and the tests don't call those. rasterio stays: the impact tests use it.
       - name: Install dependencies
         run: |
-          grep -viE '^(sentence-transformers|rasterio|earthengine-api)' requirements.txt > /tmp/requirements-ci.txt
+          grep -viE '^(sentence-transformers|earthengine-api)' requirements.txt > /tmp/requirements-ci.txt
           pip install -r /tmp/requirements-ci.txt pytest
 
       - name: Run tests

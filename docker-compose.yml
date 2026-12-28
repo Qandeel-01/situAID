@@ -26,18 +26,20 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql://situaid:situaid@db:5432/situaid
+      # Downloaded population rasters and elevation tiles survive restarts
+      POP_CACHE_DIR: /cache/pop
+      TERRAIN_CACHE_DIR: /cache/terrain
+    volumes:
+      - datacache:/cache
     ports:
       - "8001:8000"
     depends_on:
       db:
         condition: service_healthy
-    # ── Optional volume mounts ──────────────────────────────────────────────
-    # WorldPop 1 km population COG (Phase 2):
-    #   volumes:
+    # ── Optional mounts (add under volumes: above) ──────────────────────────
+    # WorldPop 1 km population COG for the chat's population_exposure tool:
     #     - /path/on/host/ppp_2020_1km_Aggregated.tif:/data/pop.tif:ro
-    #
     # GEE service-account key (Phase 3) — also set GEE_KEY_JSON=/secrets/gee-key.json in .env:
-    #   volumes:
     #     - /path/on/host/gee-key.json:/secrets/gee-key.json:ro
 
   frontend:
@@ -53,3 +55,4 @@ services:
 
 volumes:
   pgdata:
+  datacache:

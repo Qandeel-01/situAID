@@ -211,6 +211,9 @@ input[type="range"].range::-moz-range-thumb { width: 14px; height: 14px; border:
   padding: 8px 10px !important;
 }
 
+/* Impact section inside map popups */
+.impact { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; }
+
 /* ── Guided tour ─────────────────────────────────────────────────────────── */
 
 .tour { position: fixed; inset: 0; z-index: 1000; }

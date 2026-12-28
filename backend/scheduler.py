@@ -81,6 +81,18 @@ def run_hazard_feeds() -> None:
             dispatch()
         except Exception:
             log.exception("Alert dispatch after hazard feeds failed")
+        # People in each current disaster's impact zone (population rasters are
+        # downloaded per country on first use, so the first run is the slow one)
+        if os.environ.get("IMPACT_REFRESH", "true").lower() not in ("0", "false", "no"):
+            try:
+                import countries
+                from db import SessionLocal
+                from impact import refresh_current
+                with SessionLocal() as db:
+                    countries.ensure_loaded(db)
+                    _hazard_status["impacts_computed"] = refresh_current(db)
+            except Exception:
+                log.exception("Impact refresh failed")
     finally:
         _hazard_status.update(running=False, last_finished=datetime.now(timezone.utc))
         _hazard_lock.release()
