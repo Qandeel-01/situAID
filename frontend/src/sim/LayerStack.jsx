@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { contours } from "d3-contour";
-import { fireColor, mmiColor, waterColor } from "./simData.js";
+import { fireColor, mmiColor, waterColor, waveColor, windColor } from "./simData.js";
 
 const S = 440;              // plane size in CSS px
 const GAP = 92;             // distance between planes when exploded
@@ -120,6 +120,19 @@ export default function LayerStack({ prep, result, t }) {
         const c = fireColor(Math.min(1, (t - field[k]) / 8));
         d.set([c[0], c[1], c[2], 235], k * 4);
       }
+    } else if (kind === "cyclone") {
+      for (let k = 0; k < nx * ny; k++) {
+        if (!(prep.arrival[k] >= 0) || prep.arrival[k] > t) continue;
+        const c = windColor(field[k]);
+        d.set([c[0], c[1], c[2], 220], k * 4);
+      }
+    } else if (kind === "tsunami") {
+      for (let k = 0; k < nx * ny; k++) {
+        if (field[k] === nodata || field[k] > t) continue;
+        const age = Math.min(1, (t - field[k]) / Math.max(result.timeline.end * 0.5, 1));
+        const c = waveColor(age);
+        d.set([c[0], c[1], c[2], 235 - 110 * age], k * 4);
+      }
     } else {
       const max = result.timeline.end;
       for (let k = 0; k < nx * ny; k++) {
@@ -139,10 +152,18 @@ export default function LayerStack({ prep, result, t }) {
     const g = result.grid;
     const ox = ((result.params.lon - g.west) / (g.east - g.west)) * S;
     const oy = ((g.north - result.params.lat) / (g.north - g.south)) * S;
-    ctx.beginPath(); ctx.arc(ox, oy, 7, 0, Math.PI * 2); ctx.stroke();
+    if (kind === "cyclone") {
+      // The track instead of an origin
+      const X = (lon) => ((lon - g.west) / (g.east - g.west)) * S, Y = (lat) => ((g.north - lat) / (g.north - g.south)) * S;
+      ctx.beginPath();
+      result.track.forEach((p, i) => (i ? ctx.lineTo(X(p.lon), Y(p.lat)) : ctx.moveTo(X(p.lon), Y(p.lat))));
+      ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.arc(ox, oy, 7, 0, Math.PI * 2); ctx.stroke();
+    }
   };
 
-  const hazardLabel = { earthquake: "Shaking", wildfire: "Fire spread", flood: "Water" }[kind];
+  const hazardLabel = { earthquake: "Shaking", wildfire: "Fire spread", flood: "Water", cyclone: "Wind", tsunami: "Wave" }[kind];
   const planes = [
     { label: "Relief", draw: drawRelief, deps: [prep], solid: true },
     { label: "Elevation", draw: drawContours, deps: [lines] },

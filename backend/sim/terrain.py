@@ -130,9 +130,15 @@ def _tile(client: httpx.Client, z: int, x: int, y: int) -> np.ndarray:
 
 def elevation(grid: Grid, client: httpx.Client | None = None) -> np.ndarray:
     """Bilinear-sampled elevation (m, sea floor negative) at every cell centre."""
-    z = _zoom_for(grid.cell_m, grid.lat)
-    n = 2 ** z
     lon, lat = grid.centers()
+    return sample(lon, lat, _zoom_for(grid.cell_m, grid.lat), client)
+
+
+def sample(lon, lat, z: int, client: httpx.Client | None = None) -> np.ndarray:
+    """Bilinear-sampled elevation (m) at arbitrary points, from zoom-z tiles."""
+    lon = np.asarray(lon, dtype=np.float64)
+    lat = np.asarray(lat, dtype=np.float64)
+    n = 2 ** z
     # Global pixel coordinates (Web Mercator) of each cell centre
     px = (lon + 180.0) / 360.0 * n * 256
     lat_r = np.radians(np.clip(lat, -85.05, 85.05))

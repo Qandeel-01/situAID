@@ -479,6 +479,47 @@ def simulate_flood(lat: float = Query(..., ge=-85, le=85), lon: float = Query(..
     return _sim(sim_run.flood, db, lon, lat, max_rise_m, half_km)
 
 
+@app.get("/simulate/cyclone")
+def simulate_cyclone(hazard_id: Optional[int] = Query(None, description="a cyclone's /hazards id"),
+                     event_id: Optional[int] = Query(None, description="a GDACS cyclone event id"),
+                     lat: Optional[float] = Query(None, ge=-60, le=60), lon: Optional[float] = Query(None, ge=-180, le=180),
+                     heading_deg: float = Query(315, ge=0, le=360), speed_kmh: float = Query(15, ge=3, le=60),
+                     wind_kmh: float = Query(200, ge=65, le=320), hours: int = Query(48, ge=12, le=120),
+                     db: Session = Depends(get_db)):
+    """
+    Wind swath of a tropical cyclone: a real storm's track and forecast (hazard_id or
+    event_id), or a what-if storm passing (lat, lon) with a heading, speed and peak wind.
+    """
+    from sim import tracks
+
+    def run():
+        if hazard_id is not None or event_id is not None:
+            eid = event_id
+            if eid is None:
+                row = db.execute(text("SELECT props->>'event_id' FROM hazard_events "
+                                      "WHERE id = :i AND hazard = 'cyclone'"), {"i": hazard_id}).scalar()
+                if not row:
+                    raise HTTPException(status_code=404, detail="No cyclone with that id")
+                eid = int(row)
+            track = tracks.gdacs_track(eid)
+        elif lat is not None and lon is not None:
+            track = tracks.synthetic_track(lon, lat, heading_deg, speed_kmh, wind_kmh, hours)
+            track["params"] = {"landfall": [lon, lat], "heading_deg": heading_deg,
+                               "speed_kmh": speed_kmh, "wind_kmh": wind_kmh, "hours": hours}
+        else:
+            raise ValueError("Give a cyclone (hazard_id or event_id) or a what-if point (lat, lon).")
+        return sim_run.cyclone(db, track)
+    return _sim(run)
+
+
+@app.get("/simulate/tsunami")
+def simulate_tsunami(lat: float = Query(..., ge=-80, le=80), lon: float = Query(..., ge=-180, le=180),
+                     magnitude: float = Query(..., ge=6.5, le=9.6), depth_km: float = Query(20, ge=0, le=700),
+                     hours: float = Query(8, ge=1, le=24), db: Session = Depends(get_db)):
+    """Travel time of a tsunami across the ocean and the wave height expected on each coast."""
+    return _sim(sim_run.tsunami, db, lon, lat, magnitude, depth_km, hours)
+
+
 @app.get("/simulate/scenarios")
 def simulate_scenarios(db: Session = Depends(get_db)):
     """Ready-made scenarios from live data and the archive."""
@@ -511,8 +552,51 @@ def simulate_scenarios(db: Session = Depends(get_db)):
     if fl:
         out.append({"kind": "flood", "group": "Live", "title": fl["title"],
                     "params": {"lat": fl["lat"], "lon": fl["lon"], "max_rise_m": 6}})
+    for c in db.execute(text("""
+        SELECT id, title, severity FROM hazard_events
+        WHERE hazard = 'cyclone' AND is_current AND props ? 'event_id'
+        ORDER BY severity DESC NULLS LAST LIMIT 3
+    """)).mappings().all():
+        out.append({"kind": "cyclone", "group": "Live", "title": c["title"].replace("Tropical Cyclone ", ""),
+                    "params": {"hazard_id": c["id"]}})
+    t = db.execute(text("""
+        SELECT title, severity, COALESCE((props->>'depth_km')::float, 10) AS depth,
+               ST_X(centroid) AS lon, ST_Y(centroid) AS lat
+        FROM hazard_events
+        WHERE hazard = 'earthquake' AND severity >= 6.5 AND started_at >= NOW() - INTERVAL '7 days'
+          AND COALESCE((props->>'depth_km')::float, 10) <= 100
+        ORDER BY severity DESC LIMIT 1
+    """)).mappings().first()
+    if t:
+        out.append({"kind": "tsunami", "group": "Live", "title": t["title"],
+                    "params": {"lat": t["lat"], "lon": t["lon"], "magnitude": t["severity"],
+                               "depth_km": t["depth"], "hours": 8}})
     # Well-known places to explore the models (coordinates only; the run uses real terrain)
     out += [
+        # Cyclones: GDACS event ids (tracks fetched from GDACS)
+        {"kind": "cyclone", "group": "Historical", "title": "Cyclone Amphan · Bay of Bengal · May 2020",
+         "params": {"event_id": 1000667}},
+        {"kind": "cyclone", "group": "Historical", "title": "Hurricane Dorian · Bahamas · Sep 2019",
+         "params": {"event_id": 1000588}},
+        {"kind": "cyclone", "group": "Historical", "title": "Cyclone Idai · Mozambique · Mar 2019",
+         "params": {"event_id": 1000552}},
+        {"kind": "cyclone", "group": "Historical", "title": "Cyclone Biparjoy · Arabian Sea · Jun 2023",
+         "params": {"event_id": 1000975}},
+        {"kind": "cyclone", "group": "What if", "title": "Category 4 cyclone into Karachi",
+         "params": {"lat": 24.80, "lon": 66.95, "heading_deg": 20, "speed_kmh": 14, "wind_kmh": 220, "hours": 48}},
+        {"kind": "cyclone", "group": "What if", "title": "Category 5 cyclone into Chittagong, Bangladesh",
+         "params": {"lat": 22.30, "lon": 91.75, "heading_deg": 15, "speed_kmh": 18, "wind_kmh": 260, "hours": 48}},
+        # Tsunamis: USGS epicentres
+        {"kind": "tsunami", "group": "Historical", "title": "Tōhoku, Japan · M9.1 · 11 Mar 2011",
+         "params": {"lat": 38.297, "lon": 142.373, "magnitude": 9.1, "depth_km": 29, "hours": 12}},
+        {"kind": "tsunami", "group": "Historical", "title": "Sumatra–Andaman · M9.1 · 26 Dec 2004",
+         "params": {"lat": 3.316, "lon": 95.854, "magnitude": 9.1, "depth_km": 30, "hours": 10}},
+        {"kind": "tsunami", "group": "Historical", "title": "Maule, Chile · M8.8 · 27 Feb 2010",
+         "params": {"lat": -36.122, "lon": -72.898, "magnitude": 8.8, "depth_km": 23, "hours": 16}},
+        {"kind": "tsunami", "group": "What if", "title": "M8.7 on the Makran coast, off Pakistan",
+         "params": {"lat": 24.9, "lon": 63.5, "magnitude": 8.7, "depth_km": 20, "hours": 6}},
+        {"kind": "tsunami", "group": "What if", "title": "M9.0 Cascadia, off Oregon and Washington",
+         "params": {"lat": 45.5, "lon": -125.0, "magnitude": 9.0, "depth_km": 20, "hours": 12}},
         {"kind": "earthquake", "group": "Historical", "title": "Kahramanmaraş, Türkiye · M7.8 · 6 Feb 2023",
          "params": {"lat": 37.226, "lon": 37.014, "magnitude": 7.8, "depth_km": 10}},
         {"kind": "earthquake", "group": "What if", "title": "M7.5 under Karachi",

@@ -69,7 +69,9 @@ function fmtDate(iso) {
 
 export function HazardPopup({ p, onSimulate, onZone }) {
   const a = alertMeta(p.alert_level);
-  const canSim = p.hazard === "earthquake" || p.hazard === "flood" || p.hazard === "wildfire";
+  const canSim = ["earthquake", "flood", "wildfire", "cyclone"].includes(p.hazard);
+  // Big shallow earthquakes can be tsunamigenic: offer the tsunami run too
+  const canTsunami = p.hazard === "earthquake" && Number(p.magnitude ?? p.severity) >= 6.5 && Number(p.depth_km ?? 10) <= 100;
   return (
     <div style={{ minWidth: 260, maxWidth: 320, fontSize: 12.5, lineHeight: 1.55 }}>
       <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
@@ -88,6 +90,11 @@ export function HazardPopup({ p, onSimulate, onZone }) {
         {canSim && onSimulate && (
           <button className="pill accent" onClick={() => onSimulate(p)}>
             <Icon name="simulate" size={14} /> Simulate
+          </button>
+        )}
+        {canTsunami && onSimulate && (
+          <button className="pill" onClick={() => onSimulate({ ...p, simKind: "tsunami" })}>
+            <Icon name="tsunami" size={14} /> Tsunami
           </button>
         )}
         {p.url && <a className="pill" href={p.url} target="_blank" rel="noreferrer" style={{ textDecoration: "none" }}>Report ↗</a>}

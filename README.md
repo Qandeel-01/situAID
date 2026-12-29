@@ -17,7 +17,7 @@ NASA FIRMS satellite fire detections flow into PostGIS every 30 minutes. An LLM 
 ## Features
 
 - **All major disaster types** — earthquakes (USGS) plus cyclones, floods, volcanoes, droughts and wildfires from [GDACS](https://www.gdacs.org/) (the UN/EC Global Disaster Alert and Coordination System), refreshed every 15 minutes with Green/Orange/Red alert levels and footprint polygons (cyclone wind zones, flood and drought areas)
-- **Simulation studio** — play out an earthquake (shaking intensity and P/S waves), a wildfire (spread with wind and slope) or a flood (rising water or storm surge) on real terrain anywhere on Earth, with the towns each one reaches; shown as 3D dot terrain or an exploded layer stack
+- **Simulation studio** — play out an earthquake (shaking intensity and P/S waves), a wildfire (spread with wind and slope), a flood (rising water or storm surge), a tropical cyclone (a real storm's track and forecast, or a what-if storm) or a tsunami (travel time across the ocean and height on each coast) on real terrain anywhere on Earth, with the towns each one reaches; shown as 3D dot terrain or an exploded layer stack
 - **3D globe and guided tour** — MapLibre globe with relief and satellite modes, a time slider back to 2015, and a short first-visit tour (reopen it with the **?** button)
 - **Worldwide satellite fires** — every VIIRS (NOAA-20, NOAA-21, Suomi NPP) and MODIS detection on Earth from NASA FIRMS, refreshed every 30 minutes and served to the map as vector tiles: a heat map when zoomed out, one point per detection when zoomed in. Telegram fire alerts can be limited to a region (`ALERT_BBOX`)
 - **People and facilities affected** — for every disaster, the people living in its impact zone (WorldPop 2020, 1 km, by country; by shaking intensity for earthquakes) and the hospitals, schools, fire and police stations, power plants, water works and airports inside it (OpenStreetMap). Shown in each map popup, ranked on the dashboard, and available to the chat agent
@@ -108,6 +108,8 @@ The agent geocodes locations, queries the live events database, optionally runs 
 | `GET /simulate/earthquake` | Shaking intensity grid, wave arrival per town — `?lat=&lon=&magnitude=7.8&depth_km=10` |
 | `GET /simulate/wildfire` | Fire arrival time grid — `?lat=&lon=&hours=24&fuel=grass\|forest`; optional `wind_kmh, wind_from_deg, temp_c, rh` (otherwise the Open-Meteo forecast) |
 | `GET /simulate/flood` | Water rise needed to flood each cell — `?lat=&lon=&max_rise_m=6&half_km=25` (a point in the sea means storm surge) |
+| `GET /simulate/cyclone` | Wind swath of a cyclone — a real storm (`?hazard_id=` from `/hazards`, or a GDACS `event_id=`) or a what-if storm (`?lat=&lon=&heading_deg=315&speed_kmh=15&wind_kmh=200&hours=48`) |
+| `GET /simulate/tsunami` | Tsunami travel time and coastal heights — `?lat=&lon=&magnitude=8.5&depth_km=20&hours=8` (an epicentre at sea) |
 | `GET /simulate/scenarios` | Ready-made scenarios: current events plus historical and what-if presets |
 
 ---
@@ -166,8 +168,14 @@ All inputs are free and need no key: elevation from the AWS Terrain Tiles (cache
 | Earthquake | Allen, Wald & Worden (2012) intensity prediction; P waves 6.0 km/s, S waves 3.5 km/s |
 | Wildfire | Cheney et al. (1998) grassland or McArthur Mk5 forest spread rate, Alexander (1985) ellipse, slope factor; time-dependent shortest-path spread. The domain follows the wind |
 | Flood | Priority-flood "connected bathtub": the rise at which water from the chosen point reaches each cell |
+| Cyclone | A real storm's track from the GDACS advisories (every live storm and all 1,189 archived since 2015, with the official forecast), or a what-if storm through a chosen landfall point. Wind field: Holland (1980) profile with Willoughby & Rahn (2004) shape, radius of maximum wind fitted so the gale radius matches each advisory's, plus forward-motion asymmetry; what-if storms weaken over land (Kaplan & DeMaria 1995). Shows the peak-wind swath (Saffir-Simpson colours), the moving eye with its gale and hurricane-force rings, landfalls (each with a storm-surge link to the flood simulation) and when gales reach each town |
+| Tsunami | First-wave travel time over real ocean depths at the shallow-water speed √(g·depth) (least-time path on 25-45 km cells), and the expected height on each coast from Abe's empirical relation (log H = Mw − log Δ − 5.55, levelling off far away), in the Pacific Tsunami Warning Center's threat bands. Closed seas and lakes the wave cannot reach are left out |
 
-These are screening models: one fuel everywhere, no defences or drainage, no building damage. Each result lists its assumptions under "Model and limits".
+These are screening models: one fuel everywhere, no defences or drainage, no building damage; tsunami heights more than 1,000 km away are rough (marked ≈), because the fault's orientation and islands that shield a coast matter more there. Each result lists its assumptions under "Model and limits". Arrival times were checked against 2004 Sumatra and 2011 Tōhoku: within about 20% (for example Honolulu 7.7 h against the observed ~7.5 h).
+
+| Cyclone: Hurricane Dorian, 2019 | Tsunami: Tōhoku, 2011 |
+|---|---|
+| ![Hurricane Dorian's track coloured by category, the peak-wind swath over the Bahamas, landfalls and the towns with gale-force winds](docs/screenshots/sim-cyclone.png) | ![The Tōhoku tsunami seven hours after the earthquake: the wave across the Pacific and expected heights on each coast](docs/screenshots/sim-tsunami.png) |
 
 ## Impact: people and facilities affected
 
