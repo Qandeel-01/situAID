@@ -1,13 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DeckGL from "@deck.gl/react";
-import { FlyToInterpolator } from "@deck.gl/core";
+import { COORDINATE_SYSTEM, FlyToInterpolator, WebMercatorViewport } from "@deck.gl/core";
 import { TileLayer } from "@deck.gl/geo-layers";
-import { BitmapLayer, ScatterplotLayer, TextLayer } from "@deck.gl/layers";
+import { BitmapLayer, PathLayer, ScatterplotLayer, TextLayer } from "@deck.gl/layers";
 import { Icon } from "../ui/icons.jsx";
 import LayerStack from "./LayerStack.jsx";
 import {
-  FIRE_CSS, MMI_LABELS, MMI_WORDS, TERRAIN_CSS, WATER_CSS, fireColor, fmtDuration, fmtPop,
-  mmiColor, mmiCss, prepare, waterColor,
+  FIRE_CSS, MMI_LABELS, MMI_WORDS, TERRAIN_CSS, THREATS, WATER_CSS, WAVE_CSS, WIND_CLASSES, fireColor,
+  fmtDuration, fmtPop, mmiColor, mmiCss, prepare, stormAt, waterColor, waveColor, windClass, windColor,
 } from "./simData.js";
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
@@ -20,12 +20,21 @@ const KINDS = {
   earthquake: { label: "Earthquake", icon: "earthquake", hint: "Shaking intensity and P/S waves" },
   wildfire: { label: "Wildfire", icon: "wildfire", hint: "Spread with real terrain and wind" },
   flood: { label: "Flood", icon: "flood", hint: "Which ground floods first" },
+  cyclone: { label: "Cyclone", icon: "cyclone", hint: "A real storm's track and winds, or a what-if storm" },
+  tsunami: { label: "Tsunami", icon: "tsunami", hint: "Wave travel time across the ocean and height on each coast" },
 };
+const hhmm = (h) => { const [a, b] = fmtDuration(h); return `${a}h${String(b).padStart(2, "0")}`; };
+const fmtUtc = (iso, h) => new Date(new Date(iso).getTime() + h * 3600e3)
+  .toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
 const DEFAULTS = {
   earthquake: { magnitude: 7.0, depth_km: 10 },
   wildfire: { hours: 24, fuel: "grass", weather: "forecast", wind_kmh: 35, wind_from_deg: 270, temp_c: 34, rh: 15 },
   flood: { max_rise_m: 6, half_km: 15 },
+  cyclone: { mode: "storm", heading_deg: 330, speed_kmh: 15, wind_kmh: 200, hours: 48 },
+  tsunami: { magnitude: 8.5, depth_km: 20, hours: 8 },
 };
+// A real storm needs no point; everything else does
+const needsPoint = (k, p) => !(k === "cyclone" && p.mode === "storm");
 
 function basemap(url) {
   return new TileLayer({
@@ -37,6 +46,19 @@ function basemap(url) {
                                       opacity: url.includes("Imagery") ? 0.75 : 0.9 });
     },
   });
+}
+
+/** An image layer covering the grid in lon/lat (basin-scale runs: continuous, no dot gaps). */
+function gridImage(id, g, image, opacity = 1) {
+  return new BitmapLayer({
+    id, image, opacity, bounds: [g.west, Math.max(g.south, -85), g.east, Math.min(g.north, 85)],
+    _imageCoordinateSystem: COORDINATE_SYSTEM.LNGLAT,
+  });
+}
+function paint(nx, ny, fill) {
+  const img = new ImageData(nx, ny);
+  fill(img.data);
+  return img;
 }
 
 function zoomFor(widthM, lat, px) {
@@ -115,15 +137,23 @@ export default function SimulateView({ request }) {
   }, []);
 
   const run = useCallback(async (k = kind, p = params, pt = point) => {
-    if (!pt) { setError("Pick a point on the map or choose a scenario."); return; }
+    if (k === "cyclone" && p.mode === "storm" && p.hazard_id == null && p.event_id == null) {
+      setError("Choose a live or past storm from the scenarios, or switch to What if."); return;
+    }
+    if (needsPoint(k, p) && !pt) { setError("Pick a point on the map or choose a scenario."); return; }
     setLoading(true); setError(null); setPlaying(false);
-    const q = new URLSearchParams({ lat: pt.lat.toFixed(5), lon: pt.lon.toFixed(5) });
+    const q = new URLSearchParams(needsPoint(k, p) ? { lat: pt.lat.toFixed(5), lon: pt.lon.toFixed(5) } : {});
     if (k === "earthquake") { q.set("magnitude", p.magnitude); q.set("depth_km", p.depth_km); }
     if (k === "wildfire") {
       q.set("hours", p.hours); q.set("fuel", p.fuel);
       if (p.weather === "custom") ["wind_kmh", "wind_from_deg", "temp_c", "rh"].forEach((f) => q.set(f, p[f]));
     }
     if (k === "flood") { q.set("max_rise_m", p.max_rise_m); q.set("half_km", p.half_km); }
+    if (k === "cyclone") {
+      if (p.mode === "storm") q.set(p.hazard_id != null ? "hazard_id" : "event_id", p.hazard_id ?? p.event_id);
+      else ["heading_deg", "speed_kmh", "wind_kmh", "hours"].forEach((f) => q.set(f, p[f]));
+    }
+    if (k === "tsunami") ["magnitude", "depth_km", "hours"].forEach((f) => q.set(f, p[f]));
     try {
       const res = await fetch(`${API}/simulate/${k}?${q}`);
       const data = await res.json();
@@ -132,10 +162,21 @@ export default function SimulateView({ request }) {
       setT(0);
       const width = containerRef.current?.clientWidth || 1200;
       const widthM = data.grid.nx * data.grid.cell_m;
+      const big = data.kind === "cyclone" || data.kind === "tsunami";
+      let fit = null;
+      if (big) {
+        // Fit the whole area between the side panels (Mercator makes tall areas taller)
+        const height = containerRef.current?.clientHeight || 800;
+        const g = data.grid;
+        fit = new WebMercatorViewport({ width, height }).fitBounds(
+          [[g.west, Math.max(g.south, -80)], [g.east, Math.min(g.north, 80)]],
+          { padding: { left: 350, right: 330, top: 130, bottom: 100 } });
+      }
       setViewState({
-        longitude: (data.grid.west + data.grid.east) / 2, latitude: (data.grid.south + data.grid.north) / 2,
-        zoom: zoomFor(widthM, pt.lat, width * 0.75),
-        pitch: 52, bearing: -24, transitionDuration: 2200, transitionInterpolator: new FlyToInterpolator(),
+        longitude: fit ? fit.longitude : (data.grid.west + data.grid.east) / 2,
+        latitude: fit ? fit.latitude : (data.grid.south + data.grid.north) / 2,
+        zoom: fit ? fit.zoom : zoomFor(widthM, pt.lat, width * 0.75),
+        pitch: big ? 25 : 52, bearing: big ? 0 : -24, transitionDuration: 2200, transitionInterpolator: new FlyToInterpolator(),
       });
       setTimeout(() => setPlaying(true), 2300);
     } catch (e) {
@@ -150,7 +191,7 @@ export default function SimulateView({ request }) {
     if (!request) return;
     const k = request.kind;
     const p = { ...DEFAULTS[k], ...(request.params || {}) };
-    const pt = { lat: request.params.lat, lon: request.params.lon };
+    const pt = request.params?.lat != null ? { lat: request.params.lat, lon: request.params.lon } : null;
     setKind(k); setParams(p); setPoint(pt); setResult(null);
     run(k, p, pt);
   }, [request]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -158,7 +199,11 @@ export default function SimulateView({ request }) {
   const chooseScenario = (s) => {
     const p = { ...DEFAULTS[s.kind], ...s.params };
     if (s.kind === "wildfire") p.weather = s.params.wind_kmh != null ? "custom" : "forecast";
-    const pt = { lat: s.params.lat, lon: s.params.lon };
+    if (s.kind === "cyclone") {
+      p.mode = s.params.lat != null ? "whatif" : "storm";
+      if (p.mode === "storm") p.title = s.title;
+    }
+    const pt = s.params.lat != null ? { lat: s.params.lat, lon: s.params.lon } : null;
     setKind(s.kind); setParams(p); setPoint(pt); setResult(null);
     run(s.kind, p, pt);
   };
@@ -189,7 +234,8 @@ export default function SimulateView({ request }) {
     const { n, field, nodata, lon, lat } = prep;
     const idx = [];
     for (let k = 0; k < n; k++) {
-      if (result.kind === "earthquake" ? field[k] >= 3.5 : field[k] !== nodata) idx.push(k);
+      if (result.kind === "earthquake" ? field[k] >= 3.5
+        : result.kind === "cyclone" ? prep.arrival[k] >= 0 : field[k] !== nodata) idx.push(k);
     }
     let dist = null;
     if (result.kind === "earthquake") {
@@ -198,7 +244,9 @@ export default function SimulateView({ request }) {
       const kx = 111.32 * Math.cos((la * Math.PI) / 180);
       for (let k = 0; k < n; k++) dist[k] = Math.hypot((lon[k] - lo) * kx, (lat[k] - la) * 110.57);
     }
+    const flat = result.kind === "cyclone" || result.kind === "tsunami";
     const terrainAt = (plon, plat) => {
+      if (flat) return 0;               // basin-scale runs are drawn flat
       const g = result.grid;
       const j = Math.min(prep.nx - 1, Math.max(0, Math.floor(((plon - g.west) / (g.east - g.west)) * prep.nx)));
       const i = Math.min(prep.ny - 1, Math.max(0, Math.floor(((g.north - plat) / (g.north - g.south)) * prep.ny)));
@@ -217,6 +265,15 @@ export default function SimulateView({ request }) {
       const rp = Math.sqrt(Math.max(0, (result.timeline.p_kms * t) ** 2 - d * d));
       const reached = result.places.filter((p) => p.s_arrival_s <= t);
       return { rs, rp, reached, people: reached.filter((p) => p.mmi >= 6).reduce((a, p) => a + p.pop, 0) };
+    }
+    if (k === "cyclone") {
+      const eye = stormAt(result.track, t);
+      const reached = result.places.filter((p) => p.gale_h != null && p.gale_h <= t);
+      return { eye, reached, people: reached.reduce((a, p) => a + p.pop, 0) };
+    }
+    if (k === "tsunami") {
+      const reached = result.places.filter((p) => p.arrival_h != null && p.arrival_h <= t);
+      return { reached, people: reached.filter((p) => p.height_m >= 3).reduce((a, p) => a + p.pop, 0) };
     }
     let count = 0;
     for (const kk of extra.idx) if (prep.field[kk] <= t) count++;
@@ -238,8 +295,12 @@ export default function SimulateView({ request }) {
     if (!prep || !result) return out;
     const { positions, terrainColors, g, field, elev, exaggeration } = prep;
     const cell = g.cell_m;
+    // Basin-scale runs are drawn as images (continuous at any latitude), local ones as 3D dots
+    const big = result.kind === "cyclone" || result.kind === "tsunami";
     const z = (k) => positions[k * 3 + 2];
-    out.push(new ScatterplotLayer({
+    if (big) {
+      out.push(gridImage("terrain-img", g, paint(prep.nx, prep.ny, (d) => d.set(terrainColors))));
+    } else out.push(new ScatterplotLayer({
       id: "terrain", data: { length: prep.n },
       getPosition: (_, { index }) => [positions[index * 3], positions[index * 3 + 1], positions[index * 3 + 2]],
       getFillColor: (_, { index }) => terrainColors.subarray(index * 4, index * 4 + 4),
@@ -275,6 +336,46 @@ export default function SimulateView({ request }) {
         getRadius: cell * 0.5, radiusUnits: "meters", billboard: false,
         updateTriggers: { getFillColor: t, getPosition: t },
       }));
+    } else if (kind_ === "cyclone") {
+      const { arrival } = prep;
+      out.push(gridImage("swath-img", g, paint(prep.nx, prep.ny, (d) => {
+        for (const k of extra.idx) {
+          if (arrival[k] > t) continue;
+          const c = windColor(field[k]);
+          d[k * 4] = c[0]; d[k * 4 + 1] = c[1]; d[k * 4 + 2] = c[2]; d[k * 4 + 3] = 165;
+        }
+      })));
+      const tr = result.track;
+      const segs = [];
+      for (let i = 1; i < tr.length; i++) segs.push({ path: [[tr[i - 1].lon, tr[i - 1].lat], [tr[i].lon, tr[i].lat]], fc: tr[i].forecast, w: tr[i].wind_kmh });
+      out.push(new PathLayer({
+        id: "track", data: segs, getPath: (d) => d.path, widthUnits: "pixels",
+        getWidth: (d) => (d.fc ? 2 : 3), getColor: (d) => (d.fc ? [255, 255, 255, 150] : [...windColor(d.w), 255]),
+      }));
+      const eye = now.eye;
+      if (eye) {
+        out.push(new ScatterplotLayer({
+          id: "wind-radii", data: [{ r: eye.r_gale_km, c: [255, 255, 255, 200] }, { r: eye.r_hur_km, c: [255, 143, 32, 255] }].filter((d) => d.r > 0),
+          getPosition: [eye.lon, eye.lat, lift * 6], getRadius: (d) => d.r * 1000,
+          radiusUnits: "meters", filled: false, stroked: true, getLineColor: (d) => d.c,
+          lineWidthUnits: "pixels", getLineWidth: 2, updateTriggers: { getRadius: t },
+        }));
+        out.push(new ScatterplotLayer({
+          id: "eye", data: [eye], getPosition: (d) => [d.lon, d.lat, lift * 7],
+          getRadius: 8, radiusUnits: "pixels", getFillColor: (d) => [...windColor(d.wind_kmh), 255], stroked: true,
+          getLineColor: [6, 8, 10, 255], lineWidthUnits: "pixels", getLineWidth: 2, updateTriggers: { getPosition: t },
+        }));
+      }
+    } else if (kind_ === "tsunami") {
+      const span = Math.max(result.timeline.end * 0.5, 1);
+      out.push(gridImage("wave-img", g, paint(prep.nx, prep.ny, (d) => {
+        for (const k of extra.idx) {
+          if (field[k] > t) continue;
+          const age = Math.min(1, (t - field[k]) / span);
+          const c = waveColor(age);
+          d[k * 4] = c[0]; d[k * 4 + 1] = c[1]; d[k * 4 + 2] = c[2]; d[k * 4 + 3] = 235 - 120 * age;
+        }
+      })));
     } else {
       const top = prep.elevHi * exaggeration + lift * 8;
       out.push(new ScatterplotLayer({
@@ -297,7 +398,7 @@ export default function SimulateView({ request }) {
     }
 
     // Origin
-    out.push(new ScatterplotLayer({
+    if (kind_ !== "cyclone") out.push(new ScatterplotLayer({
       id: "origin", data: [result.params], getPosition: (d) => [d.lon, d.lat, extra.terrainAt(d.lon, d.lat) + lift * 3],
       getRadius: 7, radiusUnits: "pixels", getFillColor: [255, 255, 255, 255], stroked: true,
       getLineColor: [6, 8, 10, 255], lineWidthUnits: "pixels", getLineWidth: 2,
@@ -306,8 +407,11 @@ export default function SimulateView({ request }) {
     // Places: highlighted once the hazard reaches them
     const reached = new Set(now.reached.map((p) => p.name + p.lon));
     const hazardRgb = kind_ === "wildfire" ? [255, 138, 61] : kind_ === "flood" ? [76, 184, 255] : null;
-    const placeRgb = (p) => (reached.has(p.name + p.lon)
-      ? (hazardRgb || mmiColor(p.mmi).map(Math.round)) : [235, 240, 238]);
+    const rgbOf = (h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+    const placeRgb = (p) => (!reached.has(p.name + p.lon) ? [235, 240, 238]
+      : kind_ === "cyclone" ? windColor(p.peak_kmh)
+        : kind_ === "tsunami" ? rgbOf(THREATS[p.threat].color)
+          : (hazardRgb || mmiColor(p.mmi).map(Math.round)));
     out.push(new ScatterplotLayer({
       id: "places", data: result.places,
       getPosition: (p) => [p.lon, p.lat, extra.terrainAt(p.lon, p.lat) + lift * 4],
@@ -345,6 +449,21 @@ export default function SimulateView({ request }) {
         { value: fmtPop(now.people), unit: "", label: "People in places shaken VI+" },
       ];
     }
+    if (result.kind === "cyclone") {
+      const w = now.eye?.wind_kmh ?? 0;
+      return [
+        { value: fmtUtc(result.timeline.start, t), unit: "UTC", label: now.eye?.forecast ? "Forecast position" : "Observed position" },
+        { value: Math.round(w), unit: "KM/H", label: windClass(w)[3] },
+        { value: fmtPop(now.people), unit: "", label: `People in ${now.reached.length} places with gale winds` },
+      ];
+    }
+    if (result.kind === "tsunami") {
+      return [
+        { value: hhmm(t), unit: "", label: "After the earthquake" },
+        { value: String(now.reached.length), unit: "", label: "Coastal places reached" },
+        { value: fmtPop(now.people), unit: "", label: "People in places with waves over 3 m" },
+      ];
+    }
     if (result.kind === "wildfire") {
       const [h, m] = fmtDuration(t);
       return [
@@ -365,6 +484,17 @@ export default function SimulateView({ request }) {
       return { reached: p.s_arrival_s <= t, main: MMI_LABELS[Math.round(p.mmi)], color: mmiCss(p.mmi),
                sub: `S-wave ${p.s_arrival_s.toFixed(0)} s · warning ${p.warning_s.toFixed(0)} s` };
     }
+    if (result.kind === "cyclone") {
+      const c = windClass(p.peak_kmh);
+      return { reached: p.gale_h != null && p.gale_h <= t, main: `${p.peak_kmh}`, color: c[1],
+               sub: `${c[3]} · gales from ${fmtUtc(result.timeline.start, p.gale_h ?? 0)} UTC` };
+    }
+    if (result.kind === "tsunami") {
+      const a = p.arrival_h;
+      return { reached: a != null && a <= t, main: `${p.far ? "≈" : ""}${p.height_m < 10 ? p.height_m.toFixed(1) : Math.round(p.height_m)} m`,
+               color: THREATS[p.threat].color,
+               sub: a == null ? `not reached in ${result.timeline.end} h · ${p.dist_km} km` : `arrives ${hhmm(a)} · ${p.dist_km} km` };
+    }
     if (result.kind === "wildfire") {
       const a = p.arrival_h;
       return { reached: a != null && a <= t, main: a == null ? "—" : `${fmtDuration(a)[0]}h${String(fmtDuration(a)[1]).padStart(2, "0")}`,
@@ -376,6 +506,8 @@ export default function SimulateView({ request }) {
   };
 
   const timeLabel = !result ? "" : result.kind === "earthquake" ? `${t.toFixed(0)} s / ${end} s`
+    : result.kind === "cyclone" ? `${Math.round(t)} h / ${Math.round(end)} h`
+    : result.kind === "tsunami" ? `${hhmm(t)} / ${end} h`
     : result.kind === "wildfire" ? `${t.toFixed(1)} h / ${end} h` : `+${t.toFixed(1)} m / ${end} m`;
 
   const p = params;
@@ -409,9 +541,9 @@ export default function SimulateView({ request }) {
             Real terrain and weather, published models. Pick a scenario or any point on Earth.
           </div>
         </div>
-        <div style={{ display: "flex", gap: 6, padding: "0 18px 12px" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "0 18px 12px" }}>
           {Object.entries(KINDS).map(([k, m]) => (
-            <button key={k} className={`pill ${kind === k ? "active" : ""}`} style={{ flex: 1, justifyContent: "center", padding: 0 }}
+            <button key={k} className={`pill ${kind === k ? "active" : ""}`} style={{ flex: "1 0 28%", justifyContent: "center", padding: 0 }}
                     onClick={() => { setKind(k); setParams({ ...DEFAULTS[k] }); setResult(null); }}>
               <Icon name={m.icon} size={14} /> {m.label}
             </button>
@@ -435,7 +567,17 @@ export default function SimulateView({ request }) {
             );
           })}
 
-          <div className="eyebrow" style={{ margin: "14px 0 8px" }}>Location</div>
+          {kind === "cyclone" && (<>
+            <div className="eyebrow" style={{ margin: "14px 0 8px" }}>Storm</div>
+            <Segmented small value={p.mode} onChange={(v) => set({ mode: v })} options={[["storm", "Real storm"], ["whatif", "What if"]]} />
+            <div style={{ fontSize: 11.5, color: "var(--text-3)", lineHeight: 1.5, margin: "8px 0 4px" }}>
+              {p.mode === "storm"
+                ? (p.title ? <>Selected: <span style={{ color: "var(--text)" }}>{p.title}</span></> : "Choose a live or past storm above. Its track and forecast come from GDACS.")
+                : "A straight track through the point you pick (its landfall), with the heading, speed and wind below."}
+            </div>
+          </>)}
+          {needsPoint(kind, p) && (<>
+          <div className="eyebrow" style={{ margin: "14px 0 8px" }}>{kind === "cyclone" ? "Landfall point" : kind === "tsunami" ? "Epicentre (at sea)" : "Location"}</div>
           <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 14 }}>
             <div style={{ flex: 1, fontVariantNumeric: "tabular-nums", color: point ? "var(--text)" : "var(--text-3)", fontSize: 12.5 }}>
               {point ? `${point.lat.toFixed(3)}°, ${point.lon.toFixed(3)}°` : "No point yet"}
@@ -444,6 +586,7 @@ export default function SimulateView({ request }) {
               <Icon name="target" size={14} /> {picking ? "Click the map…" : "Pick on map"}
             </button>
           </div>
+          </>)}
 
           <div className="eyebrow" style={{ margin: "6px 0 10px" }}>Parameters</div>
           {kind === "earthquake" && (<>
@@ -466,6 +609,25 @@ export default function SimulateView({ request }) {
               <Slider label="Temperature" value={p.temp_c} min={0} max={48} step={1} onChange={(v) => set({ temp_c: v })} fmt={(v) => `${v} °C`} />
               <Slider label="Humidity" value={p.rh} min={3} max={90} step={1} onChange={(v) => set({ rh: v })} fmt={(v) => `${v}%`} />
             </>)}
+          </>)}
+          {kind === "cyclone" && p.mode === "whatif" && (<>
+            <Slider label="Peak wind" value={p.wind_kmh} min={70} max={300} step={5} onChange={(v) => set({ wind_kmh: v })}
+                    fmt={(v) => `${v} km/h · ${windClass(v)[3]}`} />
+            <Slider label="Heading" value={p.heading_deg} min={0} max={359} step={5} onChange={(v) => set({ heading_deg: v })}
+                    fmt={(v) => `${v}° ${["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(v / 45) % 8]}`} />
+            <Slider label="Forward speed" value={p.speed_kmh} min={5} max={40} step={1} onChange={(v) => set({ speed_kmh: v })} fmt={(v) => `${v} km/h`} />
+            <Slider label="Duration" value={p.hours} min={24} max={96} step={6} onChange={(v) => set({ hours: v })} fmt={(v) => `${v} h`} />
+          </>)}
+          {kind === "cyclone" && p.mode === "storm" && (
+            <div style={{ fontSize: 11.5, color: "var(--text-3)", lineHeight: 1.5 }}>A real storm uses its own advisories: no settings.</div>
+          )}
+          {kind === "tsunami" && (<>
+            <Slider label="Magnitude" value={p.magnitude} min={6.5} max={9.5} step={0.1} onChange={(v) => set({ magnitude: v })} fmt={(v) => `M${v.toFixed(1)}`} />
+            <Slider label="Depth" value={p.depth_km} min={0} max={100} step={5} onChange={(v) => set({ depth_km: v })} fmt={(v) => `${v} km`} />
+            <Slider label="Time to follow" value={p.hours} min={1} max={24} step={1} onChange={(v) => set({ hours: v })} fmt={(v) => `${v} h`} />
+            <div style={{ fontSize: 11.5, color: "var(--text-3)", lineHeight: 1.5 }}>
+              Pick a point at sea on a subduction zone (where most big tsunamis start). Longer times cover a wider ocean.
+            </div>
           </>)}
           {kind === "flood" && (<>
             <Slider label="Water rise" value={p.max_rise_m} min={1} max={20} step={0.5} onChange={(v) => set({ max_rise_m: v })} fmt={(v) => `${v} m`} />
@@ -534,12 +696,67 @@ export default function SimulateView({ request }) {
             )}
             {result.kind === "wildfire" && <Gradient title="Time since fire arrived" stops={FIRE_CSS} left="front" right="8 h+" />}
             {result.kind === "flood" && <Gradient title="Water depth" stops={WATER_CSS} left="shallow" right="deep" />}
+            {result.kind === "cyclone" && (
+              <div>
+                <div className="eyebrow" style={{ marginBottom: 6 }}>Peak wind (Saffir-Simpson)</div>
+                <div style={{ display: "flex", gap: 2 }}>
+                  {WIND_CLASSES.slice(1).map(([kmh, c, short, words]) => (
+                    <div key={short} style={{ flex: 1, textAlign: "center" }} title={`${words}: ${kmh}+ km/h`}>
+                      <div style={{ height: 6, borderRadius: 2, background: c }} />
+                      <div style={{ fontSize: 10.5, color: "var(--text-3)", marginTop: 3 }}>{short}</div>
+                    </div>
+                  ))}
+                </div>
+                <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 6 }}>
+                  Rings: gale-force (white) and hurricane-force (orange) winds now. Thin white track: forecast.
+                </div>
+              </div>
+            )}
+            {result.kind === "tsunami" && (<>
+              <Gradient title="Wave · time since it passed" stops={WAVE_CSS} left="front" right={`${result.timeline.end / 2} h+`} />
+              <div>
+                <div className="eyebrow" style={{ marginBottom: 6 }}>Expected height on the coast</div>
+                <div style={{ display: "flex", gap: 2 }}>
+                  {["minor", "currents", "tsunami", "major"].map((k) => (
+                    <div key={k} style={{ flex: 1, textAlign: "center" }}>
+                      <div style={{ height: 6, borderRadius: 2, background: THREATS[k].color }} />
+                      <div style={{ fontSize: 10.5, color: "var(--text-3)", marginTop: 3 }}>{THREATS[k].label}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>)}
             <Gradient title={`Terrain · ${prep.exaggeration.toFixed(1)}× vertical`} stops={TERRAIN_CSS}
                       left={`${Math.round(Math.max(prep.elevLo, 0))} m`} right={`${Math.round(prep.elevHi)} m`} />
           </div>
-          <div style={{ padding: "12px 14px 4px" }} className="eyebrow">Places in the area · {result.places.length}</div>
+          {result.kind === "cyclone" && result.summary.landfalls?.length > 0 && (
+            <div style={{ padding: "10px 14px", borderBottom: "1px solid var(--line)" }}>
+              <div className="eyebrow" style={{ marginBottom: 6 }}>Landfalls</div>
+              {result.summary.landfalls.map((l) => (
+                <div key={l.t_h} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, marginBottom: 4 }}>
+                  <span className="dot" style={{ background: windClass(l.wind_kmh)[1] }} />
+                  <span style={{ flex: 1 }}>{fmtUtc(result.timeline.start, l.t_h)} UTC · {l.category}</span>
+                  <button className="pill" style={{ height: 24, fontSize: 11 }} title="Storm surge at this landfall (flood simulation)"
+                          onClick={() => chooseScenario({ kind: "flood", params: { lat: l.lat, lon: l.lon, max_rise_m: 5, half_km: 30 } })}>
+                    Surge
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          {result.kind === "tsunami" && (result.summary.deep || result.summary.reached_domain_edge) && (
+            <div style={{ padding: "10px 14px", borderBottom: "1px solid var(--line)", fontSize: 11.5, color: "var(--text-2)", lineHeight: 1.5 }}>
+              {result.summary.deep && <div>Deep earthquakes (over 100 km) rarely cause tsunamis: these heights are a worst case.</div>}
+              {result.summary.reached_domain_edge && <div>The wave leaves the area within {result.timeline.end} h; follow it longer to see farther coasts.</div>}
+            </div>
+          )}
+          <div style={{ padding: "12px 14px 4px" }} className="eyebrow">
+            {result.kind === "cyclone" ? "Places with gale winds" : result.kind === "tsunami" ? "Coastal places" : "Places in the area"} · {result.places.length}
+          </div>
           <div style={{ flex: 1, overflowY: "auto", padding: "0 8px 8px" }}>
-            {result.places.length === 0 && <div style={{ color: "var(--text-3)", padding: 8 }}>No towns over 500 people here.</div>}
+            {result.places.length === 0 && <div style={{ color: "var(--text-3)", padding: 8 }}>
+              {result.kind === "cyclone" ? "No towns over 10,000 people get gale-force winds." : result.kind === "tsunami" ? "No coastal towns over 5,000 people in the area." : "No towns over 500 people here."}
+            </div>}
             {result.places.map((pl) => {
               const st = placeStatus(pl);
               return (

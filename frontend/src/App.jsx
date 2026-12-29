@@ -180,6 +180,18 @@ export default function App() {
     focus({ lat, lon, zoom: 7 });
   }, [focus]);
   const simulate = useCallback((p, at) => {
+    if (p.simKind === "tsunami") {
+      setSimRequest({ kind: "tsunami", at: Date.now(), params: { lat: at.lat, lon: at.lon,
+        magnitude: Math.max(6.5, Number(p.magnitude ?? p.severity ?? 8)), depth_km: Number(p.depth_km ?? 20), hours: 8 } });
+      setView("simulate");
+      return;
+    }
+    if (p.hazard === "cyclone") {
+      setSimRequest({ kind: "cyclone", at: Date.now(),
+                      params: { mode: "storm", hazard_id: p.id, title: String(p.title || "").replace("Tropical Cyclone ", "") } });
+      setView("simulate");
+      return;
+    }
     const kind = p.hazard === "earthquake" ? "earthquake" : p.hazard === "flood" ? "flood" : "wildfire";
     const params = { lat: at.lat, lon: at.lon };
     if (kind === "earthquake") Object.assign(params, { magnitude: Number(p.magnitude ?? p.severity ?? 6.5), depth_km: Number(p.depth_km ?? 10) });

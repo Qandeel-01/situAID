@@ -42,6 +42,27 @@ const FIRE = [[0, hex("#fff3c4")], [0.08, hex("#ffc45e")], [0.25, hex("#ff7a1f")
 // Water: shallow cyan → deep blue
 const WATER = [[0, hex("#a6ecff")], [0.35, hex("#4cb8ff")], [1, hex("#1440b8")]];
 
+// Cyclone wind: the Saffir-Simpson colours used on hurricane track maps (km/h, 1-min sustained)
+export const WIND_CLASSES = [
+  [0, "#5ebaff", "TD", "Depression"], [63, "#00faf4", "TS", "Tropical storm"], [119, "#ffffcc", "1", "Category 1"],
+  [154, "#ffe775", "2", "Category 2"], [178, "#ffc140", "3", "Category 3"], [209, "#ff8f20", "4", "Category 4"],
+  [252, "#ff6060", "5", "Category 5"]];
+export function windClass(kmh) {
+  let c = WIND_CLASSES[0];
+  for (const w of WIND_CLASSES) if (kmh >= w[0]) c = w;
+  return c;
+}
+export const windColor = (kmh) => hex(windClass(kmh)[1]);
+// Tsunami: white wavefront → cyan → deep blue as the wave passes
+const WAVE = [[0, hex("#ffffff")], [0.12, hex("#a6ecff")], [0.45, hex("#3d9bff")], [1, hex("#163d8f")]];
+export function waveColor(ageFrac) { return ramp(WAVE, ageFrac); }
+export const WAVE_CSS = WAVE.map(([, c]) => `rgb(${c.join(",")})`);
+// Pacific Tsunami Warning Center threat bands
+export const THREATS = {
+  major: { color: "#ff5c5c", label: "Over 3 m" }, tsunami: { color: "#ff9a1f", label: "1–3 m" },
+  currents: { color: "#ffd84d", label: "0.3–1 m" }, minor: { color: "#a6ecff", label: "Under 0.3 m" },
+};
+
 export function terrainColor(t) { return ramp(TERRAIN, t); }
 export function fireColor(ageFrac) { return ramp(FIRE, ageFrac); }
 export function waterColor(depthFrac) { return ramp(WATER, depthFrac); }
@@ -66,6 +87,8 @@ export function prepare(result) {
   // Vertical exaggeration: relief about 7% of the area's width, within 1–25×
   const exaggeration = Math.min(25, Math.max(1, (widthM * 0.07) / Math.max(hi - Math.min(lo, 0), 40)));
 
+  const ocean = result.kind === "tsunami" || result.kind === "cyclone";
+  const arrival = result.arrival ? decodeGrid(result.arrival) : null;
   const lon = new Float64Array(n), lat = new Float64Array(n);
   const positions = new Float32Array(n * 3);
   const terrainColors = new Uint8Array(n * 4);
@@ -80,7 +103,11 @@ export function prepare(result) {
       const ew = (elev[i * nx + Math.min(j + 1, nx - 1)] - elev[i * nx + Math.max(j - 1, 0)]) / (2 * g.cell_m);
       const ns = (elev[Math.max(i - 1, 0) * nx + j] - elev[Math.min(i + 1, ny - 1) * nx + j]) / (2 * g.cell_m);
       const s = Math.min(1.25, Math.max(0.35, 0.82 + (-ew * 0.707 + ns * 0.707) * 3.2));
-      if (elev[k] <= 0) {
+      if (elev[k] <= 0 && ocean) {
+        // Basin-scale runs: shade the sea by depth (the wave speed depends on it)
+        const d = Math.min(1, Math.sqrt(-elev[k] / 7000));
+        terrainColors.set([lerp(58, 10, d), lerp(102, 28, d), lerp(150, 62, d), 225], k * 4);
+      } else if (elev[k] <= 0) {
         terrainColors.set([10, 30, 40, 110], k * 4);
       } else {
         const c = terrainColor((elev[k] - lo) / (hi - lo || 1));
@@ -88,7 +115,7 @@ export function prepare(result) {
       }
     }
   }
-  return { g, n, nx, ny, elev, field, nodata, lon, lat, positions, terrainColors, exaggeration,
+  return { g, n, nx, ny, elev, field, nodata, arrival, lon, lat, positions, terrainColors, exaggeration,
            elevLo: lo, elevHi: hi, cellKm2: (g.cell_m / 1000) ** 2 };
 }
 
@@ -104,6 +131,22 @@ export function activeAt(prep, result, t) {
   }
   for (let k = 0; k < n; k++) if (field[k] !== nodata && field[k] <= t) count++;
   return { areaKm2: count * cellKm2 };
+}
+
+/** Storm position and winds at time t (h), interpolated along the track steps. */
+export function stormAt(track, t) {
+  if (!track?.length) return null;
+  if (t <= track[0].t) return track[0];
+  for (let i = 1; i < track.length; i++) {
+    const a = track[i - 1], b = track[i];
+    if (t <= b.t) {
+      const k = (t - a.t) / (b.t - a.t || 1);
+      const mix = (f) => a[f] + (b[f] - a[f]) * k;
+      return { t, lon: mix("lon"), lat: mix("lat"), wind_kmh: mix("wind_kmh"), r_gale_km: mix("r_gale_km"),
+               r_hur_km: mix("r_hur_km"), forecast: b.forecast };
+    }
+  }
+  return track[track.length - 1];
 }
 
 export function fmtDuration(hours) {
